@@ -52,10 +52,17 @@ void check(const char* what) {
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    int x32;
+    memcpy(&x32, static_cast<const uint8_t*>(x) + 4 * i32, sizeof(x32));
+    return x32;
+#else
     const uint16_t* x16 = (const uint16_t*) x;
     int x32 = x16[2 * i32 + 0] << 0;
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
+#endif
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -941,9 +948,19 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 
 // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
@@ -1595,9 +1612,13 @@ template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_do
 #pragma unroll
         for (int i = 0; i < QR6_K; ++i) {
             r.sc[i] = scales[4 * i];
-            const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
-            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+            const uint32_t vil = ((uint32_t) vl >> (4 * i)) & 0x0F0F0F0Fu;
+            const uint32_t vih = (((uint32_t) vh >> (4 * i)) << 4) & 0x30303030u;
+#if defined(__HIPCC__)
+            r.vi[i] = (int) ((((vil | vih) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+#else
+            r.vi[i] = __vsubss4((int) (vil | vih), 0x20202020);
+#endif
         }
         r.d = __half2float(bq6_K->d);
         return r;

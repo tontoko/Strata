@@ -1177,6 +1177,101 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 #endif
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+using df2_v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using df2_v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+__device__ __forceinline__ int df2_rdna_u4x4_to_s8x4(uint32_t q) {
+    return (int) ((((q | 0x80808080u) - 0x08080808u) ^ 0x80808080u));
+}
+
+template <bool Q4, int KS = 4>
+__global__ void __launch_bounds__(KS * 32) gemm_rdna_wmma_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                                 const float* __restrict__ xd, int n_in, int ncols) {
+#if STRATA_DF2_WMMA_GFX11
+    const int tid = threadIdx.x;
+    const int ks = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+    const int half = lane >> 4;
+    const int row_g = blockIdx.x * 16;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in >> 5;
+    const bool col_ok = r16 < ncols;
+
+    const uint8_t* base_q0 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* base_q1 = base_q0 + (size_t) 8 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* base_q = (r16 < 8 ? base_q0 : base_q1) + (size_t) (r16 & 7) * (Q4 ? 256 : 512);
+    const __half* base_d0 = sg.d + (size_t) row0 * nb;
+    const __half* base_d1 = base_d0 + (size_t) 8 * nb;
+    const __half* base_d = (r16 < 8 ? base_d0 : base_d1) + (r16 & 7) * 16;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int blk = ks; blk < nb; blk += KS) {
+        const int st = blk >> 4;
+        const int bi = blk & 15;
+        const float wd = __half2float(base_d[(size_t) st * 128 + bi]);
+        int4 wa_mine;
+        if constexpr (Q4) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(base_q + (size_t) st * 2048 + bi * 16 + (half << 3));
+            wa_mine = make_int4(
+                df2_rdna_u4x4_to_s8x4(raw.x & 0x0F0F0F0Fu),
+                df2_rdna_u4x4_to_s8x4((raw.x >> 4) & 0x0F0F0F0Fu),
+                df2_rdna_u4x4_to_s8x4(raw.y & 0x0F0F0F0Fu),
+                df2_rdna_u4x4_to_s8x4((raw.y >> 4) & 0x0F0F0F0Fu));
+        } else {
+            wa_mine = *reinterpret_cast<const int4*>(base_q + (size_t) st * 4096 + bi * 32 + (half << 4));
+        }
+        int4 xb_mine = make_int4(0, 0, 0, 0);
+        float xd_v = 0.0f;
+        if (col_ok) {
+            xb_mine = *reinterpret_cast<const int4*>(xq + (size_t) r16 * n_in + blk * 32 + (half << 4));
+            xd_v = xd[(size_t) r16 * nb + blk];
+        }
+        const int4 wa_other = make_int4(
+            df2_xmov_i32<16>(wa_mine.x), df2_xmov_i32<16>(wa_mine.y),
+            df2_xmov_i32<16>(wa_mine.z), df2_xmov_i32<16>(wa_mine.w));
+        const int4 xb_other = make_int4(
+            df2_xmov_i32<16>(xb_mine.x), df2_xmov_i32<16>(xb_mine.y),
+            df2_xmov_i32<16>(xb_mine.z), df2_xmov_i32<16>(xb_mine.w));
+
+        const df2_v4i a_m = {wa_mine.x, wa_mine.y, wa_mine.z, wa_mine.w};
+        const df2_v4i b_m = {xb_mine.x, xb_mine.y, xb_mine.z, xb_mine.w};
+        const df2_v4i a_o = {wa_other.x, wa_other.y, wa_other.z, wa_other.w};
+        const df2_v4i b_o = {xb_other.x, xb_other.y, xb_other.z, xb_other.w};
+        df2_v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_m, true, b_m, ci, false);
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_o, true, b_o, ci, false);
+
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
+            acc[k] = fmaf(wdk * xd_v, (float) ci[k], acc[k]);
+        }
+    }
+
+    __shared__ float s_part[KS][16][8];
+    if (col_ok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s_part[ks][2 * k + half][r16] = acc[k];
+    }
+    __syncthreads();
+    if (ks == 0 && col_ok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int r = 2 * k + half;
+            const float sum = (s_part[0][r][r16] + s_part[1][r][r16]) + (s_part[2][r][r16] + s_part[3][r][r16]);
+            sg.y[(size_t) r16 * sg.n_out + row0 + r] = sum;
+        }
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
+#endif
+}
+#endif
+
 // Clean-room MIT sm_80+ batched INT8 Tensor Core DFlash2 GEMM for arbitrary ncols (prefill context updates):
 // each 128-thread CTA owns 16 output rows x up to 64 columns, reading weights ONCE per 64 tokens (8x fewer weight loads!).
 template <bool Q4>
@@ -1867,6 +1962,34 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             check("gemm8_tc");
         }
         return;
+    }
+#elif defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    static const bool rdna_wmma_gemm_ok = [] {
+        const char* e = std::getenv("STRATA_DF2_GEMM_WMMA");
+        if (e != nullptr && e[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return gfx_arch_is_gfx11_wmma(p.gcnArchName);
+    }();
+    if (rdna_wmma_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && ncols <= 8 &&
+        rows >= 2048 && rows <= 8192 && (rows & 15) == 0 && n_in >= 2048) {
+        bool all16 = true;
+        for (int i = 0; i < n; ++i)
+            if ((mats[i].n_out & 15) != 0) all16 = false;
+        if (all16) {
+            if (mats[0].q4) {
+                gemm_rdna_wmma_kernel<true, 4><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm4_rdna_wmma");
+            } else {
+                gemm_rdna_wmma_kernel<false, 4><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                check("gemm8_rdna_wmma");
+            }
+            return;
+        }
     }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size

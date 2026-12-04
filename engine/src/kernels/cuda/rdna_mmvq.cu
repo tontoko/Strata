@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
@@ -32,6 +33,9 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_dp4a_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_dp4a_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                         const void* w2, float* y2, int n_out2);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -275,78 +279,135 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
 using v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
-// 1 block = 4 waves (128 threads), 64 output rows (16 per wave) x up to 16 token columns.
-// Each K step processes one 32-element Q8_0/Q8_1 block via two 16x16x16 INT8 WMMA ops, scaling per-block in FP32.
-__global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
-                                                               float* __restrict__ y, int n_in, int n_out, int ncols) {
+template <int KS = 4>
+__global__ void __launch_bounds__(KS * 32) rdna_q80_wmma_t8_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
+                                                                   float* __restrict__ y, int n_in, int n_out, int ncols) {
 #if STRATA_RDNA_WMMA_I8
     const int tid = threadIdx.x;
-    const int wv = tid >> 5;
+    const int ks = tid >> 5;
     const int lane = tid & 31;
     const int r16 = lane & 15;
     const int half = lane >> 4;
-    const int row0 = (blockIdx.x * 4 + wv) * 16;
+    const int row0 = blockIdx.x * 16;
+    if (row0 >= n_out) return;
     const int nb = n_in / 32;
+    const int row = row0 + r16;
+    const bool row_ok = row < n_out;
+    const bool col_ok = r16 < ncols;
 
-    __shared__ int s_x[16][8];      // [col 0..15][8 int32 = 32 int8]
-    __shared__ float s_xd[16];      // [col 0..15] q8_1 scale
+    const Q80* w_row = row_ok ? (w + (size_t) row * nb) : nullptr;
+    const Q81* x_col = col_ok ? (x + (size_t) r16 * nb) : nullptr;
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int blk = 0; blk < nb; ++blk) {
-        // Cooperatively stage ncols x 32 int8 activations + scales into LDS (128 threads = 16 cols x 8 int32)
-        const int sc = tid >> 3;
-        const int si = tid & 7;
-        if (sc < ncols) {
-            const Q81* xb = x + (size_t) sc * nb + blk;
-            s_x[sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
-            if (si == 0) s_xd[sc] = __low2float(xb->ds);
-        } else {
-            s_x[sc][si] = 0;
-            if (si == 0) s_xd[sc] = 0.0f;
-        }
-        __syncthreads();
-
-        // Load 16 rows x 32 int8 weights for this wave: lane (half, r16) loads row (row0 + r16)
-        const int row = row0 + r16;
-        v4i a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
+    for (int blk = ks; blk < nb; blk += KS) {
+        int4 wa_mine = make_int4(0, 0, 0, 0);
         float wd = 0.0f;
-        if (row < n_out) {
-            const Q80* wb = w + (size_t) row * nb + blk;
+        if (row_ok) {
+            const Q80* wb = w_row + blk;
             wd = __half2float(wb->d);
-            const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
-            auto ld32 = [&](int idx) -> int {
-                return (int) q16[2 * idx] | ((int) q16[2 * idx + 1] << 16);
-            };
-            a0[0] = ld32(0); a0[1] = ld32(1); a0[2] = ld32(2); a0[3] = ld32(3);
-            a1[0] = ld32(4); a1[1] = ld32(5); a1[2] = ld32(6); a1[3] = ld32(7);
+            memcpy(&wa_mine, wb->qs + (half << 4), 16);
         }
-        v4i b0 = {s_x[r16][0], s_x[r16][1], s_x[r16][2], s_x[r16][3]};
-        v4i b1 = {s_x[r16][4], s_x[r16][5], s_x[r16][6], s_x[r16][7]};
+        int4 xb_mine = make_int4(0, 0, 0, 0);
+        float xd = 0.0f;
+        if (col_ok) {
+            const Q81* xb = x_col + blk;
+            xd = __low2float(xb->ds);
+            memcpy(&xb_mine, xb->qs + (half << 4), 16);
+        }
+        const int4 wa_other = make_int4(
+            __shfl_xor_sync(0xffffffffu, wa_mine.x, 16),
+            __shfl_xor_sync(0xffffffffu, wa_mine.y, 16),
+            __shfl_xor_sync(0xffffffffu, wa_mine.z, 16),
+            __shfl_xor_sync(0xffffffffu, wa_mine.w, 16));
+        const int4 xb_other = make_int4(
+            __shfl_xor_sync(0xffffffffu, xb_mine.x, 16),
+            __shfl_xor_sync(0xffffffffu, xb_mine.y, 16),
+            __shfl_xor_sync(0xffffffffu, xb_mine.z, 16),
+            __shfl_xor_sync(0xffffffffu, xb_mine.w, 16));
+
+        const v4i a_m = {wa_mine.x, wa_mine.y, wa_mine.z, wa_mine.w};
+        const v4i b_m = {xb_mine.x, xb_mine.y, xb_mine.z, xb_mine.w};
+        const v4i a_o = {wa_other.x, wa_other.y, wa_other.z, wa_other.w};
+        const v4i b_o = {xb_other.x, xb_other.y, xb_other.z, xb_other.w};
         v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
-        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci, false);
-        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci, false);
-        // Output layout on Wave32 WMMA: lane (half, col=r16) holds rows (2*k + half) for k=0..7 at column r16!
-        // Fetch wd for row (row0 + 2*k + half) via lane shuffle from lane (2*k + half)
-        const float xd = s_xd[r16];
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_m, true, b_m, ci, false);
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_o, true, b_o, ci, false);
+
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
             acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
         }
-        __syncthreads();
     }
 
-    if (r16 < ncols) {
+    __shared__ float s_part[KS][16][16];
+    if (col_ok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s_part[ks][2 * k + half][r16] = acc[k];
+    }
+    __syncthreads();
+    if (ks == 0 && col_ok) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int out_row = row0 + 2 * k + half;
-            if (out_row < n_out) y[(size_t) r16 * n_out + out_row] = acc[k];
+            const int r = 2 * k + half;
+            const int out_row = row0 + r;
+            if (out_row < n_out) {
+                float sum = s_part[0][r][r16];
+#pragma unroll
+                for (int s = 1; s < KS; ++s) sum += s_part[s][r][r16];
+                y[(size_t) r16 * n_out + out_row] = sum;
+            }
         }
     }
 #else
     (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols;
 #endif
+}
+
+template <int NC>
+__global__ void __launch_bounds__(256) rdna_q80_dp4a_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
+                                                            float* __restrict__ y, int n_in, int n_out,
+                                                            const Q80* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    int row = blockIdx.x * 8 + wave;
+    if (w2 != nullptr && row >= n_out) {
+        row -= n_out;
+        w = w2;
+        y = y2;
+        n_out = n_out2;
+    }
+    if (row >= n_out) return;
+    const int nb = n_in / 32;
+    const Q80* wr = w + (size_t) row * nb;
+    const int sub = lane & 3;
+    const int b0 = lane >> 2;
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    for (int blk = b0; blk < nb; blk += 8) {
+        const Q80* wb = wr + blk;
+        int2 wq;
+        memcpy(&wq, wb->qs + sub * 8, 8);
+        const float wd = __half2float(wb->d);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb = x + (size_t) c * nb + blk;
+            const int* xq = reinterpret_cast<const int*>(xb->qs) + sub * 2;
+            int s = dot4_s8(wq.x, xq[0], 0);
+            s = dot4_s8(wq.y, xq[1], s);
+            acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
 }
 
 bool arch_is_rdna3_or_4() {
@@ -464,19 +525,62 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
     return true;
 }
 
+bool rdna_q80_dp4a_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                         const void* w2v, float* y2, int n_out2) {
+    if (!rdna_q6k_enabled()) return false;
+    static const bool dp4a_on = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q80_DP4A");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!dp4a_on) return false;
+    if (ncols < 1 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    if (w2v != nullptr && (n_out % 8) != 0) return false;
+    const auto* wb = static_cast<const Q80*>(w);
+    const auto* w2 = static_cast<const Q80*>(w2v);
+    const auto* x = static_cast<const Q81*>(xq);
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
+    cudaStream_t s = (cudaStream_t) stream;
+    const int xs = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const Q81* xc = x + (size_t) c0 * xs;
+        float* yc = y + (size_t) c0 * n_out;
+        float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
+        switch (nc) {
+            case 1: rdna_q80_dp4a_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 2: rdna_q80_dp4a_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 3: rdna_q80_dp4a_kernel<3><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 4: rdna_q80_dp4a_kernel<4><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 5: rdna_q80_dp4a_kernel<5><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 6: rdna_q80_dp4a_kernel<6><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            case 7: rdna_q80_dp4a_kernel<7><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            default: rdna_q80_dp4a_kernel<8><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+        }
+    }
+    return true;
+}
+
+bool rdna_q80_dp4a_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return rdna_q80_dp4a_mmvq2(w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
+}
+
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled()) return false;
-    static const bool wmma_dec_off = [] {
+    static const int wmma_mode = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        return v != nullptr && v[0] == '0';
+        if (v != nullptr && v[0] == '0') return 0;
+        if (v != nullptr && v[0] == '1') return 1;
+        return 2;
     }();
-    if (wmma_dec_off) return false;
-    if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+    if (wmma_mode == 0) return false;
+    const int min_cols = (wmma_mode == 1) ? 8 : 9;
+    if (ncols < min_cols || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
     if (!arch_is_gfx11_wmma()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
     }
-    const unsigned blocks = (unsigned) ((n_out + 63) / 64);
-    rdna_q80_wmma_t8_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(
+    if (n_in < 128) return false;
+    const unsigned blocks = (unsigned) ((n_out + 15) / 16);
+    rdna_q80_wmma_t8_kernel<4><<<blocks, 128, 0, (cudaStream_t) stream>>>(
         static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
     return true;
 }
@@ -489,6 +593,8 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q80_dp4a_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q80_dp4a_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 
 #endif
 
