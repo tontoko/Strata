@@ -2591,12 +2591,12 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const uint8_t* wr = blob + w_off;
         const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;   // NVFP4: s_down
-        if (hb == 20) {
+        if (hb > 0 && hb <= 20) {
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
-                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                const int words = n * (20 * 9);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                const int words = n * (hb * 9);
                 if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
                 for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
                 iq_sync_lds();
@@ -2607,14 +2607,14 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         row_dot_multi<TD, 1, true, STAGE_TQ>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
                         if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
                     } else if (n == 2) {
-                        const int off2[2] = { 0, 20 };
+                        const int off2[2] = { 0, hb };
                         float s2[2];
                         row_dot_multi<TD, 2, true, STAGE_TQ>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
                         if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane] * sd;
                     } else {
                         int off[GRP_NC];
 #pragma unroll
-                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
+                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
                         float s[GRP_NC];
                         row_dot_multi<TD, GRP_NC, false, STAGE_TQ>(wr, s_hq, off, n, nb, lane, s, s_grid);
 #pragma unroll
@@ -7171,8 +7171,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (q36geo) {
             const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
-            if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-            else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            if (L.gu_type == 12) {
+                if (ts) s27_gu_kernel<12, true, 4, true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                else s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            } else {
+                if (ts) s27_gu_kernel<13, true, 4, true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            }
             s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
             const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
             switch (L.d_type) {
