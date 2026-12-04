@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -2657,9 +2658,11 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 #define STRATA_EXPDEC_MINB 4   // gate/up __launch_bounds__ min blocks per SM by default (STRATA_EXPDEC_MINB at runtime): 4 = up to 64
                                // registers, as the default kernels (bench: equal on the 2080 Ti, 0.87-0.95 on the 3060); 2 = up to 128
 #endif
-constexpr int ED_NC = GRP_NC;   // entries staged at once
-constexpr int ED_XB = 80;       // q8_1 blocks of a gate/up row (n_embd 2560)
-constexpr int ED_HB = 20;       // q8_1 blocks of a down row (n_ff 640)
+constexpr int ED_NC = GRP_NC;
+constexpr int ED_XB = strata::core::kCompiledGeometry.n_embd / 32;
+constexpr int ED_HB = strata::core::kCompiledGeometry.n_ff / 32;
+static_assert(ED_XB % 16 == 0 && ED_XB <= 128, "ED_XB must be a multiple of 16 <= 128");
+static_assert(ED_HB == 16 || ED_HB == 20, "ED_HB must be 16 (q4_lite) or 20 (flash_next)");
 
 // the codebook of a gate/up format in shared memory: words, and the copy (every thread of the block; sync after)
 template<int TG> struct EdGrid;
@@ -2725,7 +2728,7 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
 #pragma unroll
         for (int c = 0; c < NC; ++c) { s[r][c] = 0.0f; s16[r][c] = 0.0f; }
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < (ED_XB + 16) / 32; ++j) {
         const int k = t + 32 * j;
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         typename S::W w[R];
@@ -2741,7 +2744,7 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
         }
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < ED_XB / 32; ++j) {
         const int k = t + 16 + 32 * j;
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         typename S::W w[R];
@@ -2850,7 +2853,7 @@ __device__ __forceinline__ void ed_d20_rows(const uint8_t* const* wr, const int2
 #pragma unroll
         for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {   // k = t, t + 32
+    for (int j = 0; j < (ED_HB == 20 ? 2 : 1); ++j) {
         const int k = t + 32 * j;
         typename S::W w[R];
         loadw(k, w);
@@ -2932,18 +2935,20 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c) s16[r][c] = 0.0f;
-    if (t < 4) {
-        const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        typename S::W w[R];
+    if constexpr (ED_HB == 20) {
+        if (t < 4) {
+            const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W w[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) w[r] = S::load(wr[r], kbx, iqs);
+            for (int r = 0; r < R; ++r) w[r] = S::load(wr[r], kbx, iqs);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            int u[8];
-            ed_load_u<ED_HB>(s_u, c, k, u);
-            const float d8 = s_ds[c * ED_HB + k];
+            for (int c = 0; c < NC; ++c) {
+                int u[8];
+                ed_load_u<ED_HB>(s_u, c, k, u);
+                const float d8 = s_ds[c * ED_HB + k];
 #pragma unroll
-            for (int r = 0; r < R; ++r) s16[r][c] += S::apply_u(w[r], u, d8);
+                for (int r = 0; r < R; ++r) s16[r][c] += S::apply_u(w[r], u, d8);
+            }
         }
     }
 #pragma unroll
@@ -7135,43 +7140,49 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved
     // pairs: story +1.2% 5/5, code +0.8% 5/5, after 6K +0.2% 4/5) and, since round 0215, on Windows gfx1151 (below);
     // STRATA_EXPERT_V2K=0 turns it off, =1 turns it on elsewhere (not measured on other cards)
-    static const bool v2k = [] {
+    const bool v2k = [] {
         const char* v = std::getenv("STRATA_EXPERT_V2K");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        static int cached[64] = {};
         int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (cached[dev] != 0) return cached[dev] > 0;
         cudaDeviceProp p;
-        const bool ok = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         const bool g12 = ok && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-#if defined(_WIN32)
-        // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
-        // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
         const bool strix = ok && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName);
-#else
-        const bool strix = false;
-#endif
         (void) cudaGetLastError();
+        cached[dev] = (g12 || strix) ? 1 : -1;
         return g12 || strix;
 #else
         return false;
 #endif
     }();
-    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
-    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
+    const bool q4lite_down_ok = L.d_type == 7 || L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 14 || L.d_type == 20;
+    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && q4lite_down_ok;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
 #define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (q36geo) {
-            // the gate/up of the V2K path (4 rows per warp, the chunk's activations in LDS) + SwiGLU/q8_1, and the old down kernel:
-            // for n_ff 512 the new down kernel measured slower (15.1 vs 13.4 us per layer on gfx1201, R9700)
             const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
             if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
             const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
-            launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            switch (L.d_type) {
+                case 7:  launch_down<7>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 8:  launch_down<8>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 12: launch_down<12>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 13: launch_down<13>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 14: launch_down<14>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 20: launch_down<20>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            }
         }
         else if (L.gu_type == 12 && L.d_type == 7) STRATA_V2K(12, 7);
         else if (L.gu_type == 12) STRATA_V2K(12, 8);
