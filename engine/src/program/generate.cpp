@@ -12744,6 +12744,9 @@ int main(int argc, char** argv) {
                 if (c == 0 && cap < strata::prefill::Prefill::ring_default_slots()) c = probe(kRingMin);
                 return std::max(c, small);   // never a smaller chunk than 0.1.39's
             };
+            if (gpu_holds_all && !multi_gpu && stages.empty() && std::getenv("STRATA_PREFILL_RING") == nullptr) {
+                strata::prefill::Prefill::set_ring_override(16);
+            }
             int64_t chunk = scan(nullptr);
             // The small-card prompt path (strata::small_card_prompt_path; owner's yes 2026-11-02): this chunk is what the DEFAULT prompt path got from the cache.
             // Below 8,192 tokens the default streams every expert again for every chunk, and the unfused experts plus (from two chunks) the layer-major walk
@@ -24278,14 +24281,53 @@ int main(int argc, char** argv) {
                     return e != nullptr && e[0] == '1';
                 }();
                 if (!no_free_skip && !o.kv_grow) {
+                    size_t fb = 0, tb = 0;
+                    const bool have_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+                    if (!have_mem) (void) cudaGetLastError();
                     const uint64_t own_need =
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
-                    size_t fb = 0, tb = 0;
-                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
-                        fb > own_need + (4ull << 30)) {
+                    if (have_mem && fb > own_need + (4ull << 30)) {
                         k = 0;
-                    } else {
-                        (void) cudaGetLastError();
+                    } else if (have_mem && !multi_gpu && !peer.valid() && !host_res.empty()) {
+                        bool all_res = true;
+                        for (int32_t sl : host_res) {
+                            if (sl < 0) { all_res = false; break; }
+                        }
+                        if (all_res) {
+                            constexpr uint64_t kOwnedHeadroom = 512ull << 20;
+                            strata::prefill::Prefill::set_ring_override(16);
+                            int64_t picked = 0;
+                            auto try_chunk = [&](int64_t cand) -> bool {
+                                if (cand <= 0) return false;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed_owned(g, ss, cand, srcp != nullptr);
+                                if (fb > need + kOwnedHeadroom) {
+                                    picked = cand;
+                                    return true;
+                                }
+                                return false;
+                            };
+                            if (!try_chunk(o.prefill_chunk) && o.prefill_auto) {
+                                const int64_t min_c = std::min<int64_t>(n_batched, 2048);
+                                for (int64_t nchunks = 2; nchunks <= 16; ++nchunks) {
+                                    int64_t cand = (n_batched + nchunks - 1) / nchunks;
+                                    cand = ((cand + 127) / 128) * 128;
+                                    if (cand > n_batched) cand = n_batched;
+                                    if (cand < min_c) break;
+                                    if (try_chunk(cand)) break;
+                                }
+                            }
+                            if (picked > 0) {
+                                if (picked != o.prefill_chunk) {
+                                    std::fprintf(stderr, "strata generate: all experts resident (%.2f GiB free): owned chunk %lld -> %lld tokens (0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                                    o.prefill_chunk = picked;
+                                }
+                                k = 0;
+                            } else {
+                                strata::prefill::Prefill::set_ring_override(0);
+                            }
+                        }
                     }
                 }
             }
@@ -24423,6 +24465,7 @@ int main(int argc, char** argv) {
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        if (borrow == nullptr) prefill.reset();
     }
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches

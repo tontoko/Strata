@@ -433,16 +433,30 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+bool arch_is_gfx12() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx12(p.gcnArchName)) ? 2 : 1;
+    }
+    return ok[dev] == 2;
+}
+
 }  // namespace
 
 bool rdna_q6k_enabled() {
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
-        return 0;
+        if (const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS"); off12 != nullptr && off12[0] == '0') return 0;
+        return -1;
     }();
     if (env == 0) return false;
-    return env == 1 ? true : arch_is_rdna3_or_4();
+    if (env == 1) return true;
+    if (env == 2) return arch_is_rdna3_or_4();
+    return arch_is_gfx12();
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {

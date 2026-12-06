@@ -1913,7 +1913,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
         // the trellis types) are no K-quants.
         constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
-        constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
+        constexpr bool IQD256 = !GU && (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS) && D_ROWS_K % 256 == 0;
+        constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256 || IQD256;
         auto unit = [&](int s) -> const uint8_t* {
             if constexpr (B128) return wrow + (s >> 1) * BS;
             if (GU256) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
@@ -2873,7 +2874,7 @@ static int occ_blocks(bool w12, int type, bool gu) {
     // 3 blocks per WGP, measured on gfx1201 (R9700, hip_prefill_fused_iq, one layer, 8,192 tokens x top 10 over 512 experts): Q4_K / Q5_1 16.57 ms
     // on the default launch, 15.96 at 4 blocks, 15.54 at 3, 16.52 at 2; Q5_K / Q5_1 17.25 / 16.69 / 16.20 / 17.18; parity and outputs unchanged.
     if (type == T_Q4_K || type == T_Q5_K || type == T_Q5_1) return 3;
-    return gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
+    return (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
 }
 #endif
 const DevInfo& dev_info() {
@@ -3240,6 +3241,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
+    if (d.w12 && D_ROWS_K % 256 == 0 && (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS)) return true;
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
@@ -3878,6 +3880,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
+        else if (g.d_type == T_IQ2_XXS) STRATA_NW_D(T_IQ2_XXS);
+        else if (g.d_type == T_IQ2_XS) STRATA_NW_D(T_IQ2_XS);
+        else if (g.d_type == T_IQ2_S) STRATA_NW_D(T_IQ2_S);
+        else if (g.d_type == T_IQ3_XXS) STRATA_NW_D(T_IQ3_XXS);
+        else if (g.d_type == T_IQ3_S) STRATA_NW_D(T_IQ3_S);
+        else if (g.d_type == T_IQ4_XS) STRATA_NW_D(T_IQ4_XS);
         else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH

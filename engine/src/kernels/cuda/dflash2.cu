@@ -95,6 +95,14 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
 #define STRATA_DF2_WMMA_GFX11 0
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_DF2_WMMA_GFX12 1
+#else
+#define STRATA_DF2_WMMA_GFX12 0
+#endif
+
+#define STRATA_DF2_WMMA_ANY (STRATA_DF2_WMMA_GFX11 || STRATA_DF2_WMMA_GFX12)
+
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                             const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) {
@@ -205,10 +213,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
@@ -344,27 +349,49 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-// Wave32 FP16 WMMA DFlash2 attention (gfx1100..gfx1151, STRATA_DFLASH_WMMA=1):
+// Wave32 FP16 WMMA DFlash2 attention (gfx1100..gfx1151 and gfx1200..gfx1201, STRATA_DFLASH_WMMA=1):
 // Stages Q[32][136] and K[32][136] / V^T[128][36] in _Float16 (~24.4 KiB LDS vs ~42 KiB FP32 -> 2x CTA occupancy).
 // All 4 Wave32s stay 100% active on S = Q * K^T (2x2 tiles of 16x16x16) and O += P * V (2x8 tiles of 16x16x16)
-// via direct __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 (zero rocWMMA dependency).
-typedef _Float16 df2_h16 __attribute__((ext_vector_type(16)));
+// via direct __builtin_amdgcn_wmma_f32_16x16x16_f16_w32[_gfx12] (zero rocWMMA dependency).
 typedef float df2_f8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
-#if STRATA_DF2_WMMA_GFX11
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    (void) a; (void) b;
-    __builtin_trap();
-    return c;
-#endif
+#if STRATA_DF2_WMMA_GFX12
+typedef _Float16 df2_hfrag __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_hfrag a, df2_hfrag b, df2_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
-__device__ __forceinline__ df2_h16 df2_ld_h16(const _Float16* p) {
+__device__ __forceinline__ df2_hfrag df2_ld_hfrag(const _Float16* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(df2_hfrag, a);
+}
+__device__ __forceinline__ int df2_wmma_koff(int hi) { return 8 * hi; }
+__device__ __forceinline__ int df2_wmma_drow(int i, int hi) { return 8 * hi + i; }
+#elif STRATA_DF2_WMMA_GFX11
+typedef _Float16 df2_hfrag __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_hfrag a, df2_hfrag b, df2_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+__device__ __forceinline__ df2_hfrag df2_ld_hfrag(const _Float16* p) {
     const uint4 a = *reinterpret_cast<const uint4*>(p);
     const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
     struct { uint4 x, y; } t{a, b};
-    return __builtin_bit_cast(df2_h16, t);
+    return __builtin_bit_cast(df2_hfrag, t);
 }
+__device__ __forceinline__ int df2_wmma_koff(int) { return 0; }
+__device__ __forceinline__ int df2_wmma_drow(int i, int hi) { return 2 * i + hi; }
+#else
+typedef _Float16 df2_hfrag __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_hfrag a, df2_hfrag b, df2_f8 c) {
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+}
+__device__ __forceinline__ df2_hfrag df2_ld_hfrag(const _Float16*) {
+    __builtin_trap();
+    return df2_hfrag{};
+}
+__device__ __forceinline__ int df2_wmma_koff(int) { return 0; }
+__device__ __forceinline__ int df2_wmma_drow(int i, int hi) { return 2 * i + hi; }
+#endif
 
 constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
@@ -375,7 +402,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, int kv_heads, int groups_per_kv, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
-#if STRATA_DF2_WMMA_GFX11
+#if STRATA_DF2_WMMA_ANY
     __shared__ __align__(16) _Float16 Qs[32 * AS_H];
     __shared__ __align__(16) union {
         _Float16 Ks[32 * AS_H];
@@ -396,10 +423,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
@@ -449,15 +473,16 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
 
         // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
         df2_f8 sc_acc = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const int koff = df2_wmma_koff(hi);
 #pragma unroll
         for (int d = 0; d < HD; d += 16) {
-            const df2_h16 qa = df2_ld_h16(&Qs[(q_tile + l16) * AS_H + d]);
-            const df2_h16 kb = df2_ld_h16(&KV.Ks[(k_tile + l16) * AS_H + d]);
+            const df2_hfrag qa = df2_ld_hfrag(&Qs[(q_tile + l16) * AS_H + d + koff]);
+            const df2_hfrag kb = df2_ld_hfrag(&KV.Ks[(k_tile + l16) * AS_H + d + koff]);
             sc_acc = df2_wmma_f16(qa, kb, sc_acc);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
+            const int qi = q_tile + df2_wmma_drow(i, hi);
             const int t = k_tile + l16;
             const int k = k0 + t;
             const int row = qi >> 2;
@@ -509,16 +534,16 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float cr = corr_s[q_tile + 2 * i + hi];
+            const float cr = corr_s[q_tile + df2_wmma_drow(i, hi)];
 #pragma unroll
             for (int dt = 0; dt < 4; ++dt) O[dt][i] *= cr;
         }
-        const df2_h16 pa0 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 0]);
-        const df2_h16 pa1 = df2_ld_h16(&Ps[(q_tile + l16) * PS_H + 16]);
+        const df2_hfrag pa0 = df2_ld_hfrag(&Ps[(q_tile + l16) * PS_H + 0 + koff]);
+        const df2_hfrag pa1 = df2_ld_hfrag(&Ps[(q_tile + l16) * PS_H + 16 + koff]);
 #pragma unroll
         for (int dt = 0; dt < 4; ++dt) {
-            const df2_h16 vb0 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0]);
-            const df2_h16 vb1 = df2_ld_h16(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16]);
+            const df2_hfrag vb0 = df2_ld_hfrag(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 0 + koff]);
+            const df2_hfrag vb1 = df2_ld_hfrag(&KV.Vt[(d_base + dt * 16 + l16) * VS_H + 16 + koff]);
             O[dt] = df2_wmma_f16(pa0, vb0, O[dt]);
             O[dt] = df2_wmma_f16(pa1, vb1, O[dt]);
         }
@@ -530,7 +555,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
         const int col = d_base + dt * 16 + l16;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int qi = q_tile + 2 * i + hi;
+            const int qi = q_tile + df2_wmma_drow(i, hi);
             pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
         }
     }
@@ -548,18 +573,23 @@ static bool df2_attn_wmma_enabled() {
         return v[0] != '0' ? 1 : 0;
     }();
     if (env == 0) return false;
-    static strata::core::PerDeviceFlag<> g11_dev;
+    static strata::core::PerDeviceFlag<> wmma_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    const bool g11 = g11_dev.get(dev, [](int d) {
+    const bool has_wmma = wmma_dev.get(dev, [](int d) {
         cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+               (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
+                strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName));
     });
-    if (!g11) return false;
+    if (!has_wmma) return false;
     if (env > 0) return true;
     const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
     const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
-    return !(off11 != nullptr && off11[0] == '0') && !(woff11 != nullptr && woff11[0] == '0');
+    const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
+    return !(off11 != nullptr && off11[0] == '0') &&
+           !(woff11 != nullptr && woff11[0] == '0') &&
+           !(off12 != nullptr && off12[0] == '0');
 }
 #endif  // __HIP_PLATFORM_AMD__
 
@@ -616,10 +646,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
+    if (k_begin >= nkeys) return;
 
     auto f2bf16x2 = [](float a, float b) -> uint32_t {
         const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -808,13 +835,18 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_kernel(const float* __restrict__ part, const int32_t* __restrict__ anchor_pos, int window,
+                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int a = blockIdx.x;                      // qgroup * 32 + qi
     const int qgroup = a >> 5, qi = a & 31, d = threadIdx.x;
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nkeys = (s - lo) + kDf2Rows;
+    const int nchunks = min(kDf2MaxChunks, (nkeys + kDf2Chunk - 1) / kDf2Chunk);
     float M = -INFINITY;
-    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
+    for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
     float L = 0.0f, o = 0.0f;
-    for (int c = 0; c < kDf2MaxChunks; ++c) {
+    for (int c = 0; c < nchunks; ++c) {
         const float* p = part + ((size_t) c * gridDim.x + a) * 130;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
@@ -1178,6 +1210,7 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 }
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+using df2_v2i = __attribute__((__vector_size__(2 * sizeof(int)))) int;
 using df2_v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using df2_v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
@@ -1188,7 +1221,7 @@ __device__ __forceinline__ int df2_rdna_u4x4_to_s8x4(uint32_t q) {
 template <bool Q4, int KS = 16>
 __global__ void __launch_bounds__(KS * 32) gemm_rdna_wmma_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                                  const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_WMMA_GFX11
+#if STRATA_DF2_WMMA_ANY
     const int tid = threadIdx.x;
     const int ks = tid >> 5;
     const int lane = tid & 31;
@@ -1213,6 +1246,40 @@ __global__ void __launch_bounds__(KS * 32) gemm_rdna_wmma_kernel(Df2Segs segs, c
         const int st = blk >> 4;
         const int bi = blk & 15;
         const float wd = __half2float(base_d[(size_t) st * 128 + bi]);
+#if STRATA_DF2_WMMA_GFX12
+        df2_v2i a0, a1;
+        if constexpr (Q4) {
+            const uint8_t* qp = base_q + (size_t) st * 2048 + bi * 16;
+            const uint32_t r_lo = *reinterpret_cast<const uint32_t*>(qp + (half << 2));
+            const uint32_t r_hi = *reinterpret_cast<const uint32_t*>(qp + 8 + (half << 2));
+            a0 = {df2_rdna_u4x4_to_s8x4(r_lo & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r_lo >> 4) & 0x0F0F0F0Fu)};
+            a1 = {df2_rdna_u4x4_to_s8x4(r_hi & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r_hi >> 4) & 0x0F0F0F0Fu)};
+        } else {
+            const uint8_t* qp = base_q + (size_t) st * 4096 + bi * 32;
+            const int2 w0 = *reinterpret_cast<const int2*>(qp + (half << 3));
+            const int2 w1 = *reinterpret_cast<const int2*>(qp + 16 + (half << 3));
+            a0 = {w0.x, w0.y};
+            a1 = {w1.x, w1.y};
+        }
+        df2_v2i b0 = {0, 0}, b1 = {0, 0};
+        float xd_v = 0.0f;
+        if (col_ok) {
+            const int8_t* xp = xq + (size_t) r16 * n_in + blk * 32;
+            const int2 x0 = *reinterpret_cast<const int2*>(xp + (half << 3));
+            const int2 x1 = *reinterpret_cast<const int2*>(xp + 16 + (half << 3));
+            b0 = {x0.x, x0.y};
+            b1 = {x1.x, x1.y};
+            xd_v = xd[(size_t) r16 * nb + blk];
+        }
+        df2_v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, ci, false);
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, ci, false);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float wdk = __shfl_sync(0xffffffffu, wd, 8 * half + k);
+            acc[k] = fmaf(wdk * xd_v, (float) ci[k], acc[k]);
+        }
+#else
         int4 wa_mine;
         if constexpr (Q4) {
             const uint2 raw = *reinterpret_cast<const uint2*>(base_q + (size_t) st * 2048 + bi * 16 + (half << 3));
@@ -1250,18 +1317,19 @@ __global__ void __launch_bounds__(KS * 32) gemm_rdna_wmma_kernel(Df2Segs segs, c
             const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
             acc[k] = fmaf(wdk * xd_v, (float) ci[k], acc[k]);
         }
+#endif
     }
 
     __shared__ float s_part[KS][16][8];
     if (col_ok) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s_part[ks][2 * k + half][r16] = acc[k];
+        for (int k = 0; k < 8; ++k) s_part[ks][df2_wmma_drow(k, half)][r16] = acc[k];
     }
     __syncthreads();
     if (ks == 0 && col_ok) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int r = 2 * k + half;
+            const int r = df2_wmma_drow(k, half);
             float sum = 0.0f;
 #pragma unroll
             for (int s = 0; s < KS; ++s) sum += s_part[s][r][r16];
@@ -1276,7 +1344,7 @@ __global__ void __launch_bounds__(KS * 32) gemm_rdna_wmma_kernel(Df2Segs segs, c
 template <bool Q4>
 __global__ void __launch_bounds__(256) gemm_rdna_wmma_u2_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                                 const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_WMMA_GFX11
+#if STRATA_DF2_WMMA_ANY
     const int tid = threadIdx.x;
     const int ks = tid >> 5;   // 0..7
     const int lane = tid & 31;
@@ -1304,7 +1372,68 @@ __global__ void __launch_bounds__(256) gemm_rdna_wmma_u2_kernel(Df2Segs segs, co
         const float wd0 = __low2float(wd2);
         const float wd1 = __high2float(wd2);
         const int blk0 = (st << 4) + bi0;
-
+#if STRATA_DF2_WMMA_GFX12
+        df2_v2i a00, a01, a10, a11;
+        if constexpr (Q4) {
+            // half=0 loads full 16B of bi0 (x:0..3, y:4..7, z:8..11, w:12..15); half=1 loads full 16B of bi0+1.
+            // Swap so bi0 has half=0:(x,z) half=1:(y,w) and bi1 has half=0:(x,z) half=1:(y,w).
+            const uint4 raw = *reinterpret_cast<const uint4*>(base_q + (size_t) st * 2048 + (bi0 + half) * 16);
+            const uint32_t h0_y = (uint32_t) df2_xmov_i32<16>((int) raw.y);
+            const uint32_t h0_w = (uint32_t) df2_xmov_i32<16>((int) raw.w);
+            const uint32_t h1_x = (uint32_t) df2_xmov_i32<16>((int) raw.x);
+            const uint32_t h1_z = (uint32_t) df2_xmov_i32<16>((int) raw.z);
+            const uint32_t r0_lo = (half == 0) ? raw.x : h0_y;
+            const uint32_t r0_hi = (half == 0) ? raw.z : h0_w;
+            const uint32_t r1_lo = (half == 0) ? h1_x : raw.y;
+            const uint32_t r1_hi = (half == 0) ? h1_z : raw.w;
+            a00 = {df2_rdna_u4x4_to_s8x4(r0_lo & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r0_lo >> 4) & 0x0F0F0F0Fu)};
+            a01 = {df2_rdna_u4x4_to_s8x4(r0_hi & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r0_hi >> 4) & 0x0F0F0F0Fu)};
+            a10 = {df2_rdna_u4x4_to_s8x4(r1_lo & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r1_lo >> 4) & 0x0F0F0F0Fu)};
+            a11 = {df2_rdna_u4x4_to_s8x4(r1_hi & 0x0F0F0F0Fu), df2_rdna_u4x4_to_s8x4((r1_hi >> 4) & 0x0F0F0F0Fu)};
+        } else {
+            const uint8_t* qp = base_q + (size_t) st * 4096 + bi0 * 32 + (half << 3);
+            const int2 w00 = *reinterpret_cast<const int2*>(qp);
+            const int2 w01 = *reinterpret_cast<const int2*>(qp + 16);
+            const int2 w10 = *reinterpret_cast<const int2*>(qp + 32);
+            const int2 w11 = *reinterpret_cast<const int2*>(qp + 48);
+            a00 = {w00.x, w00.y}; a01 = {w01.x, w01.y};
+            a10 = {w10.x, w10.y}; a11 = {w11.x, w11.y};
+        }
+        df2_v2i b00 = {0, 0}, b01 = {0, 0}, b10 = {0, 0}, b11 = {0, 0};
+        float xd0 = 0.0f, xd1 = 0.0f;
+        if (col_ok) {
+            const int8_t* xp = xq + (size_t) r16 * n_in + blk0 * 32 + (half << 3);
+            const int2 x00 = *reinterpret_cast<const int2*>(xp);
+            const int2 x01 = *reinterpret_cast<const int2*>(xp + 16);
+            const int2 x10 = *reinterpret_cast<const int2*>(xp + 32);
+            const int2 x11 = *reinterpret_cast<const int2*>(xp + 48);
+            b00 = {x00.x, x00.y}; b01 = {x01.x, x01.y};
+            b10 = {x10.x, x10.y}; b11 = {x11.x, x11.y};
+            const float2 xd2 = *reinterpret_cast<const float2*>(xd + (size_t) r16 * nb + blk0);
+            xd0 = xd2.x;
+            xd1 = xd2.y;
+        }
+        {
+            df2_v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a00, true, b00, ci, false);
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a01, true, b01, ci, false);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float wdk = __shfl_sync(0xffffffffu, wd0, 8 * half + k);
+                acc[k] = fmaf(wdk * xd0, (float) ci[k], acc[k]);
+            }
+        }
+        {
+            df2_v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a10, true, b10, ci, false);
+            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a11, true, b11, ci, false);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float wdk = __shfl_sync(0xffffffffu, wd1, 8 * half + k);
+                acc[k] = fmaf(wdk * xd1, (float) ci[k], acc[k]);
+            }
+        }
+#else
         int4 wa0_m, wa1_m;
         if constexpr (Q4) {
             // half=0 loads full 16B of bi0 (lo+hi halves); half=1 loads full 16B of bi0+1
@@ -1377,18 +1506,19 @@ __global__ void __launch_bounds__(256) gemm_rdna_wmma_u2_kernel(Df2Segs segs, co
                 acc[k] = fmaf(wdk * xd1, (float) ci[k], acc[k]);
             }
         }
+#endif
     }
 
     __shared__ float s_part[8][16][8];
     if (col_ok) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s_part[ks][2 * k + half][r16] = acc[k];
+        for (int k = 0; k < 8; ++k) s_part[ks][df2_wmma_drow(k, half)][r16] = acc[k];
     }
     __syncthreads();
     if (ks == 0 && col_ok) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const int r = 2 * k + half;
+            const int r = df2_wmma_drow(k, half);
             float sum = 0.0f;
 #pragma unroll
             for (int s = 0; s < 8; ++s) sum += s_part[s][r][r16];
@@ -1957,7 +2087,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch);
         check("attn_part");
     }
-    attn_merge_kernel<<<groups * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
+    attn_merge_kernel<<<groups * 32, HD, 0, (cudaStream_t) stream>>>(part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
 }
 
@@ -2102,7 +2232,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             (void) cudaGetLastError();
             return false;
         }
-        return gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12_wmma(p.gcnArchName);
     }();
     if (rdna_wmma_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && ncols <= 8 &&
         rows >= 2048 && (rows & 15) == 0 && n_in >= 2048) {

@@ -544,6 +544,74 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
+// 1-warp BV=8 GDN verify recurrence (STRATA_GDN_SPLIT=16): GS_COLS8 = 8, RG = 4 -> 32 threads (1 Wave32/CTA),
+// grid (h_v, S/8) = 512 CTAs (saturates all 56 CUs on gfx1201), 0 __syncthreads() in token loop, 1024 B LDS,
+// exact sequential (r0 + r1 + r2 + r3) shuffle reduction -> 0-ULP bitwise equal to gdn_step_split_kernel.
+constexpr int GS_COLS8 = 8;
+template<bool OUT, bool RO_STATE>
+__global__ void __launch_bounds__(32) gdn_step_split8_kernel(float* __restrict__ state, const float* __restrict__ hbuf,
+                                                             int C, const float* __restrict__ gate,
+                                                             const float* __restrict__ beta, float* __restrict__ y,
+                                                             int h_k, int h_v, int T, const int32_t* __restrict__ n_keep,
+                                                             int t_out_begin) {
+    __shared__ __align__(16) float sk[S], sq[S];
+    const int head = blockIdx.x;
+    const int c0 = blockIdx.y * GS_COLS8;
+    const int lane = threadIdx.x;        // 0..31 (single warp / Wave32)
+    const int lc = lane & 7;             // 0..7: local column
+    const int rg = lane >> 3;            // 0..3: row group
+    const int col = c0 + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const size_t row_stride = (size_t) h_v * S;
+
+    const int n = RO_STATE ? T : (n_keep ? *n_keep : T);
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+
+    const float inv_sqrt_s = rsqrtf((float) S);
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
+        *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
+        __syncwarp();
+
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        const float k0 = __shfl_sync(0xffffffffu, kv, lc + 0);
+        const float k1 = __shfl_sync(0xffffffffu, kv, lc + 8);
+        const float k2 = __shfl_sync(0xffffffffu, kv, lc + 16);
+        const float k3 = __shfl_sync(0xffffffffu, kv, lc + 24);
+        const float kv_col = k0 + k1 + k2 + k3;
+
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        if constexpr (OUT) {
+            const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
+            const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+            const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+            const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
+            if (rg == 0 && t >= t_out_begin)
+                y[(size_t) t * value_dim + head * S + col] = (o0 + o1 + o2 + o3) * inv_sqrt_s;
+        }
+    }
+    if constexpr (!RO_STATE) {
+        if (n_keep != nullptr && n > 0) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        }
+    }
+}
 // y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
 // code shape (S x RG threads; rg 0 holds oc, the other row groups contribute 0 to wsum), reading oc from y
 template<bool Q>
@@ -1249,7 +1317,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        return (sp && std::atoi(sp) == 1) || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
@@ -1337,11 +1405,36 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
-    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    static const int split_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_SPLIT");
+        if (!v || !v[0]) return 0;
+        const int n = std::atoi(v);
+        return n == 16 ? 16 : (n != 0 ? 1 : 0);
+    }();
+    const bool split = split_mode != 0;
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
+    }
+    if (split_mode == 16) {
+        const dim3 grid8((unsigned) h_v, S / GS_COLS8);
+        if (t_out_begin >= n_tok) {
+            gdn_step_split8_kernel<false, false><<<grid8, 32, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        } else {
+            if (n_keep == nullptr)
+                gdn_step_split8_kernel<true, true><<<grid8, 32, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, nullptr, t_out_begin);
+            else
+                gdn_step_split8_kernel<true, false><<<grid8, 32, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+            const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+            if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+            else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+        }
+        check("gdn_step_norm_multi (split8)");
+        return;
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case
