@@ -633,7 +633,7 @@ __global__ void __launch_bounds__(HD) q4_photon_prefill_sync_atoms_kernel(
 __global__ void q4_photon_prefill_commit_kernel(int32_t* __restrict__ d_built, int target, int n_kv) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         d_built[0] = target;
-        d_built[1] = n_kv;
+        d_built[1] = n_kv > 0 ? (n_kv - 1) : 0;
     }
 }
 
