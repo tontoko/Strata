@@ -666,6 +666,230 @@ void test_q4_photon_opt_invariants() {
     std::printf("PASS q4_photon_opt_invariants (SPLITS=16/32 coalesced count + d_built rollback)\n");
 }
 
+
+// ---------------------------------------------------------------------------
+// 5. Round 2 optimization invariants:
+//   - Query-tiled atom scan (QT=2/4, SPLITS=16/32) vs untiled (QT=1) with heterogeneous n_kv/width & tail tiles
+//   - Sub-warp 0 parallel DPP merge (1 barrier) vs serial merge across n_act=0..64, n_atom_act=0..32
+// ---------------------------------------------------------------------------
+void test_q4_photon_opt2_invariants() {
+    Rng rng;
+    const int n_blks = 45;
+    const float scale = 1.0f / std::sqrt((float) kHD);
+    const float log_alpha = std::log(1.0f);
+
+    // Build synthetic Hopfield atom bank
+    std::vector<float> ak((size_t) n_blks * kM * kHD), av((size_t) n_blks * kM * kHD);
+    std::vector<float> alw((size_t) n_blks * kM);
+    for (int b = 0; b < n_blks; ++b) {
+        for (int a = 0; a < kM; ++a) {
+            const int cnt = (b == 7 && a == 1) ? 0 : (16 + (int) (rng.next() % 33));
+            alw[(size_t) b * kM + a] = cnt > 0 ? std::log((float) cnt) : -1e20f;
+            for (int d = 0; d < kHD; ++d) {
+                ak[((size_t) b * kM + a) * kHD + d] = rng.uniform(-0.6f, 0.6f);
+                av[((size_t) b * kM + a) * kHD + d] = rng.uniform(-0.6f, 0.6f);
+            }
+        }
+    }
+
+    // Test heterogeneous n_q = 5 (partial tail tile for QT=4) and n_q = 8 (full 2 tiles for QT=4)
+    for (int n_q : {3, 5, 7, 8}) {
+        const int splits = (n_q >= 6) ? 16 : 32;
+        const int shift = (splits == 32) ? 5 : 4;
+        const int qt = (n_q >= 4) ? 4 : 2;
+
+        std::vector<int> n_kv_v(n_q), width_v(n_q);
+        std::vector<std::vector<uint32_t>> cov(n_q, std::vector<uint32_t>(n_blks, 0u));
+        std::vector<std::vector<float>> qv(n_q, std::vector<float>(kHD));
+        for (int qi = 0; qi < n_q; ++qi) {
+            // Mix active, fully-covered (n_kv == width), and varying block counts in the same tile
+            n_kv_v[qi] = (qi == 2) ? 128 : (64 * (20 + qi * 3) + 17);
+            width_v[qi] = (qi == 2) ? 128 : (128 + qi * 16);
+            for (int d = 0; d < kHD; ++d) qv[qi][d] = rng.uniform(-0.5f, 0.5f);
+            const int nb = std::min(n_blks, n_kv_v[qi] / kBlk);
+            for (int b = 0; b < nb; ++b) {
+                const int m = (int) (rng.next() % 4);
+                cov[qi][b] = (m == 0) ? 64u : (m == 1 ? 0u : (uint32_t) (rng.next() % 64));
+            }
+        }
+
+        auto run_scan = [&](int tile_q, std::vector<float>& out_m, std::vector<float>& out_l,
+                            std::vector<float>& out_acc) {
+            out_m.assign((size_t) n_q * splits, -FLT_MAX);
+            out_l.assign((size_t) n_q * splits, 0.0f);
+            out_acc.assign((size_t) n_q * splits * kHD, 0.0f);
+            const int z_tiles = (n_q + tile_q - 1) / tile_q;
+            for (int z = 0; z < z_tiles; ++z) {
+                const int q0 = z * tile_q;
+                for (int split = 0; split < splits; ++split) {
+                    std::vector<int> n_local(tile_q, 0);
+                    std::vector<bool> act(tile_q, false);
+                    int max_nl = 0;
+                    bool any_act = false;
+                    for (int qj = 0; qj < tile_q; ++qj) {
+                        const int qi = q0 + qj;
+                        if (qi < n_q) {
+                            const int nb = std::min(n_blks, n_kv_v[qi] / kBlk);
+                            const int nl = (split < nb) ? (((nb - 1 - split) >> shift) + 1) : 0;
+                            n_local[qj] = nl;
+                            act[qj] = (nl > 0 && n_kv_v[qi] > width_v[qi]);
+                            if (act[qj]) { any_act = true; max_nl = std::max(max_nl, nl); }
+                        }
+                    }
+                    if (!any_act) continue;
+                    std::vector<float> mr(tile_q, -FLT_MAX), lr(tile_q, 0.0f);
+                    std::vector<std::vector<float>> acc(tile_q, std::vector<float>(kHD, 0.0f));
+                    for (int li = 0; li < max_nl; ++li) {
+                        std::vector<int> rem(tile_q, 0);
+                        std::vector<float> ladj(tile_q, 0.0f);
+                        bool any_r = false;
+                        const int blk = split + (li << shift);
+                        for (int qj = 0; qj < tile_q; ++qj) {
+                            if (act[qj] && li < n_local[qj]) {
+                                const int r = kBlk - (int) cov[q0 + qj][blk];
+                                rem[qj] = r;
+                                if (r > 0) {
+                                    any_r = true;
+                                    ladj[qj] = log_alpha + (r < kBlk ? std::log((float) r * (1.0f / (float) kBlk)) : 0.0f);
+                                }
+                            }
+                        }
+                        if (!any_r) continue;
+                        for (int a = 0; a < kM; ++a) {
+                            const float blw = alw[(size_t) blk * kM + a];
+                            if (blw <= -1e10f) continue;
+                            for (int qj = 0; qj < tile_q; ++qj) {
+                                if (rem[qj] <= 0) continue;
+                                const float lw = blw + ladj[qj];
+                                if (lw <= -1e10f) continue;
+                                float dot = 0.0f;
+                                for (int d = 0; d < kHD; ++d)
+                                    dot = std::fma(qv[q0 + qj][d], ak[((size_t) blk * kM + a) * kHD + d], dot);
+                                dot = dot * scale + lw;
+                                const float mn = std::fmax(mr[qj], dot);
+                                const float eo = (mr[qj] == -FLT_MAX) ? 0.0f : std::exp(mr[qj] - mn);
+                                const float en = std::exp(dot - mn);
+                                lr[qj] = lr[qj] * eo + en;
+                                for (int d = 0; d < kHD; ++d)
+                                    acc[qj][d] = std::fma(en, av[((size_t) blk * kM + a) * kHD + d], acc[qj][d] * eo);
+                                mr[qj] = mn;
+                            }
+                        }
+                    }
+                    for (int qj = 0; qj < tile_q; ++qj) {
+                        const int qi = q0 + qj;
+                        if (qi >= n_q) continue;
+                        const size_t slot = (size_t) qi * splits + split;
+                        out_m[slot] = mr[qj];
+                        out_l[slot] = lr[qj];
+                        if (act[qj]) {
+                            for (int d = 0; d < kHD; ++d) out_acc[slot * kHD + d] = acc[qj][d];
+                        }
+                    }
+                }
+            }
+        };
+
+        std::vector<float> m1, l1, a1, mt, lt, at;
+        run_scan(1, m1, l1, a1);
+        run_scan(qt, mt, lt, at);
+        check(m1 == mt && l1 == lt && a1 == at, "query-tiled atom scan must be bit-identical to untiled");
+    }
+
+    // Verify sub-warp 0 parallel DPP merge vs serial reference
+    for (int n_act : {0, 1, 17, 32, 33, 64}) {
+        for (int n_atom : {0, 1, 16, 32}) {
+            std::vector<float> pm(n_act), pl(n_act), pa((size_t) n_act * kHD);
+            std::vector<float> am(n_atom), al(n_atom), aa((size_t) n_atom * kHD);
+            for (int c = 0; c < n_act; ++c) {
+                const bool masked = (c % 5 == 3);
+                pm[c] = masked ? -FLT_MAX : rng.uniform(-6.0f, 6.0f);
+                pl[c] = masked ? 0.0f : rng.uniform(0.1f, 5.0f);
+                for (int d = 0; d < kHD; ++d) pa[(size_t) c * kHD + d] = rng.uniform(-1.0f, 1.0f);
+            }
+            for (int s = 0; s < n_atom; ++s) {
+                const bool masked = (s % 4 == 2);
+                am[s] = masked ? -FLT_MAX : rng.uniform(-6.0f, 6.0f);
+                al[s] = masked ? 0.0f : rng.uniform(0.1f, 5.0f);
+                for (int d = 0; d < kHD; ++d) aa[(size_t) s * kHD + d] = rng.uniform(-1.0f, 1.0f);
+            }
+
+            // Serial reference
+            float M_ref = -FLT_MAX;
+            for (int c = 0; c < n_act; ++c) M_ref = std::fmax(M_ref, pm[c]);
+            for (int s = 0; s < n_atom; ++s) M_ref = std::fmax(M_ref, am[s]);
+            float L_ref = 0.0f;
+            std::vector<float> out_ref(kHD, 0.0f);
+            for (int c = 0; c < n_act; ++c) {
+                if (pm[c] == -FLT_MAX) continue;
+                const float w = std::exp(pm[c] - M_ref);
+                L_ref = std::fma(pl[c], w, L_ref);
+                for (int d = 0; d < kHD; ++d) out_ref[d] = std::fma(pa[(size_t) c * kHD + d], w, out_ref[d]);
+            }
+            for (int s = 0; s < n_atom; ++s) {
+                if (am[s] == -FLT_MAX) continue;
+                const float w = std::exp(am[s] - M_ref);
+                L_ref = std::fma(al[s], w, L_ref);
+                for (int d = 0; d < kHD; ++d) out_ref[d] = std::fma(aa[(size_t) s * kHD + d], w, out_ref[d]);
+            }
+            for (int d = 0; d < kHD; ++d) out_ref[d] = L_ref > 0.0f ? (out_ref[d] / L_ref) : 0.0f;
+
+            // Sub-warp 0 parallel model (exact 32-lane butterfly)
+            float lane_m[32];
+            for (int l = 0; l < 32; ++l) {
+                const float m0 = (l < n_act) ? pm[l] : -FLT_MAX;
+                const float m1 = (l + 32 < n_act) ? pm[l + 32] : -FLT_MAX;
+                const float ma = (l < n_atom) ? am[l] : -FLT_MAX;
+                lane_m[l] = std::fmax(std::fmax(m0, m1), ma);
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                float nxt[32];
+                for (int l = 0; l < 32; ++l) nxt[l] = std::fmax(lane_m[l], lane_m[l ^ o]);
+                std::memcpy(lane_m, nxt, sizeof(lane_m));
+            }
+            const float M_par = lane_m[0];
+            check(M_par == M_ref, "sub-warp max M must match serial M exactly");
+
+            std::vector<float> sw_raw(64, 0.0f), sw_atom(32, 0.0f);
+            float lane_l[32] = {};
+            for (int l = 0; l < 32; ++l) {
+                if (l < n_act) {
+                    const float w0 = (pm[l] == -FLT_MAX) ? 0.0f : std::exp(pm[l] - M_par);
+                    sw_raw[l] = w0;
+                    if (w0 != 0.0f) lane_l[l] = std::fma(pl[l], w0, lane_l[l]);
+                }
+                if (l + 32 < n_act) {
+                    const float w1 = (pm[l + 32] == -FLT_MAX) ? 0.0f : std::exp(pm[l + 32] - M_par);
+                    sw_raw[l + 32] = w1;
+                    if (w1 != 0.0f) lane_l[l] = std::fma(pl[l + 32], w1, lane_l[l]);
+                }
+                if (l < n_atom) {
+                    const float wa = (am[l] == -FLT_MAX) ? 0.0f : std::exp(am[l] - M_par);
+                    sw_atom[l] = wa;
+                    if (wa != 0.0f) lane_l[l] = std::fma(al[l], wa, lane_l[l]);
+                }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                float nxt[32];
+                for (int l = 0; l < 32; ++l) nxt[l] = lane_l[l] + lane_l[l ^ o];
+                std::memcpy(lane_l, nxt, sizeof(lane_l));
+            }
+            const float inv_L = lane_l[0] > 0.0f ? (1.0f / lane_l[0]) : 0.0f;
+            double max_d = 0.0;
+            for (int d = 0; d < kHD; ++d) {
+                float acc = 0.0f;
+                for (int c = 0; c < n_act; ++c)
+                    if (sw_raw[c] != 0.0f) acc = std::fma(pa[(size_t) c * kHD + d], sw_raw[c], acc);
+                for (int s = 0; s < n_atom; ++s)
+                    if (sw_atom[s] != 0.0f) acc = std::fma(aa[(size_t) s * kHD + d], sw_atom[s], acc);
+                max_d = std::max(max_d, std::fabs((double) (acc * inv_L) - (double) out_ref[d]));
+            }
+            check(max_d < 1e-5, "sub-warp parallel merge must match serial merge within 1e-5");
+        }
+    }
+    std::printf("PASS q4_photon_opt2_invariants (QT=2/4 query-tiled scan + 1-barrier sub-warp DPP merge)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -673,6 +897,7 @@ int main() {
     test_q4_photon_parity(12);  // Flash-Next (G=12)
     test_q36_photon_parity();   // Qwen3.6 / strata-q36
     test_q4_photon_opt_invariants();
+    test_q4_photon_opt2_invariants();
     std::printf("ALL PHOTON PARITY TESTS PASSED\n");
     return 0;
 }

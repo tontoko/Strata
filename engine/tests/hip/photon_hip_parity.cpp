@@ -283,6 +283,109 @@ bool run_case(bool host_offload, int n_q) {
     return max_abs < 5e-3;
 }
 
+
+bool run_slots_case(int n_slots) {
+    using namespace strata::kernels;
+    const auto& g = strata::core::kCompiledGeometry;
+    QsaShapes s{};
+    s.n_head = g.n_head;
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    s.page_size = 4;
+    s.idx_block = 4;
+    s.idx_top_k = 2048;
+
+    const int n_kv_heads = (int) s.n_head_kv;
+    const int n_head = (int) s.n_head;
+    const int n_blks = 6;
+    const int n_kv = n_blks * kBlk + 8;
+    const int n_pages = (n_kv + (int) s.page_size - 1) / (int) s.page_size;
+    const int cap = 256;
+    const float alpha = 1.0f;
+
+    Rng rng;
+    const size_t kv_rows = (size_t) n_pages * n_kv_heads * s.page_size;
+    const size_t kv_bytes = kv_rows * kHD * sizeof(uint16_t);
+    std::vector<uint16_t*> d_k(n_slots, nullptr), d_v(n_slots, nullptr);
+    std::vector<int32_t*> d_pt(n_slots, nullptr);
+    std::vector<int32_t> h_pt(n_pages);
+    for (int i = 0; i < n_pages; ++i) h_pt[i] = i;
+
+    q4_photon_configure(true, alpha, 0);
+    QsaAttnSlotPools sp{};
+    for (int z = 0; z < n_slots; ++z) {
+        std::vector<uint16_t> h_k(kv_rows * kHD, 0), h_v(kv_rows * kHD, 0);
+        for (size_t i = 0; i < h_k.size(); ++i) {
+            h_k[i] = f32_to_f16(rng.uniform(-0.7f, 0.7f));
+            h_v[i] = f32_to_f16(rng.uniform(-0.7f, 0.7f));
+        }
+        cudaMalloc(&d_k[z], kv_bytes);
+        cudaMalloc(&d_v[z], kv_bytes);
+        cudaMalloc(&d_pt[z], n_pages * sizeof(int32_t));
+        cudaMemcpy(d_k[z], h_k.data(), kv_bytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v[z], h_v.data(), kv_bytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pt[z], h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+        q4_photon_register_pool(d_pt[z], n_kv_heads, kHD, nullptr, nullptr, s.page_size, n_pages * s.page_size);
+        sp.p[z].k_pool = d_k[z];
+        sp.p[z].v_pool = d_v[z];
+        sp.p[z].page_table = d_pt[z];
+    }
+
+    std::vector<float> h_q((size_t) n_slots * n_head * kHD);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+    std::vector<int32_t> h_ids((size_t) n_slots * cap, -1);
+    std::vector<int32_t> h_steps((size_t) n_slots * kStepCount, 0);
+    for (int z = 0; z < n_slots; ++z) {
+        int w = 0;
+        for (int i = 0; i < 64; ++i) h_ids[(size_t) z * cap + w++] = i;
+        for (int i = 0; i < 24; ++i) h_ids[(size_t) z * cap + w++] = 64 + i * 2;
+        h_steps[(size_t) z * kStepCount + kStepPos] = n_kv - 1;
+        h_steps[(size_t) z * kStepCount + kStepNKv] = n_kv;
+        h_steps[(size_t) z * kStepCount + kStepNBid] = n_kv / (int) s.idx_block;
+        h_steps[(size_t) z * kStepCount + kStepWidth] = w;
+    }
+
+    const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap, s);
+    float *d_q = nullptr, *d_scratch = nullptr, *d_out_slots = nullptr, *d_out_ref = nullptr;
+    int32_t *d_ids = nullptr, *d_steps = nullptr;
+    cudaMalloc(&d_q, h_q.size() * sizeof(float));
+    cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t));
+    cudaMalloc(&d_steps, h_steps.size() * sizeof(int32_t));
+    cudaMalloc(&d_scratch, (size_t) n_slots * scr_f * sizeof(float));
+    cudaMalloc(&d_out_slots, h_q.size() * sizeof(float));
+    cudaMalloc(&d_out_ref, h_q.size() * sizeof(float));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    const bool ok_slots = qsa_decode_attn_slots(d_q, sp, d_ids, d_steps, cap, s, d_scratch, d_out_slots, n_slots, nullptr);
+    for (int z = 0; z < n_slots; ++z) {
+        qsa_decode_attn_batch(d_q + (size_t) z * n_head * kHD, sp.p[z], d_ids + (size_t) z * cap,
+                              d_steps + (size_t) z * kStepCount, cap, s, d_scratch + (size_t) z * scr_f,
+                              d_out_ref + (size_t) z * n_head * kHD, 1, nullptr);
+    }
+    cudaDeviceSynchronize();
+
+    std::vector<float> h_slots(h_q.size()), h_ref(h_q.size());
+    cudaMemcpy(h_slots.data(), d_out_slots, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_ref.data(), d_out_ref, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    double max_abs = 0.0;
+    for (size_t i = 0; i < h_slots.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs((double) h_slots[i] - (double) h_ref[i]));
+    }
+    for (int z = 0; z < n_slots; ++z) {
+        q4_photon_invalidate_pool(d_pt[z], nullptr);
+        cudaFree(d_pt[z]); cudaFree(d_k[z]); cudaFree(d_v[z]);
+    }
+    q4_photon_configure(false, 1.0f, 0);
+    cudaFree(d_q); cudaFree(d_ids); cudaFree(d_steps);
+    cudaFree(d_scratch); cudaFree(d_out_slots); cudaFree(d_out_ref);
+
+    std::printf("photon_hip_parity (slots=%d, ok=%d): max_abs=%.3e\n", n_slots, (int) ok_slots, max_abs);
+    return ok_slots && max_abs < 1e-5;
+}
+
 }  // namespace
 
 int main() {
@@ -291,10 +394,13 @@ int main() {
         std::printf("photon_hip_parity: no GPU device (skipping)\n");
         return 77;
     }
+    if (!run_case(false, 1)) return 1;
     if (!run_case(false, 2)) return 1;
     if (!run_case(true, 2)) return 1;
+    if (!run_case(false, 5)) return 1;
     if (!run_case(false, 8)) return 1;
     if (!run_case(true, 8)) return 1;
-    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload)\n");
+    if (!run_slots_case(3)) return 1;
+    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload + QT=1/2/4 + slots)\n");
     return 0;
 }

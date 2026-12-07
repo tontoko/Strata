@@ -841,7 +841,30 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = kv_pool_bytes(s, p.slots, st.kv_hybrid, st.kv_int8) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
+#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(hipHostMallocNonCoherent)
+        // GPU-only KV pool: allocate coarse-grained (NonCoherent) pinned host memory so RDNA3.5/RDNA4
+        // L2 and Infinity Cache (MALL: 64 MB on RX 9070, 32 MB on Strix Halo) cache repeated KV reads
+        // across Prefill (nb=32) and DFlash2 verify (n_q=8). STRATA_PHOTON_OFFLOAD_COHERENT=1 disables.
+        static const bool force_coherent = [] {
+            const char* e = std::getenv("STRATA_PHOTON_OFFLOAD_COHERENT");
+            return e != nullptr && e[0] == '1';
+        }();
+        static bool logged_nc = false;
+        if (!force_coherent) {
+            void* hp = nullptr;
+            if (hipHostMalloc(&hp, (size_t) bytes,
+                              hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent) == hipSuccess) {
+                h = static_cast<uint8_t*>(hp);
+                if (!logged_nc) {
+                    logged_nc = true;
+                    std::fprintf(stderr, "strata: --photon-offload: using GPU-cacheable hipHostMallocNonCoherent (L2/MALL cached)\n");
+                }
+            } else {
+                (void) hipGetLastError();
+            }
+        }
+#endif
+        if ((h == nullptr && (h = kv_host_alloc(bytes)) == nullptr) ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             std::fprintf(stderr, "strata: --photon-offload: cannot pin %.2f GiB of host RAM for a QSA layer's KV "
                          "(%.2f GiB pinned so far)\n", (double) bytes / 1073741824.0,

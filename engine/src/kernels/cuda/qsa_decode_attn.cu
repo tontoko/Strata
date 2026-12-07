@@ -511,11 +511,11 @@ bool attn_v3_on() {
 // 16-lane row, v_permlanex16 across the two rows - instead of ds_bpermute; the same value moves, so every sum is
 // unchanged bit for bit.
 template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || (__AMDGCN_WAVEFRONT_SIZE == 32))
     if constexpr (DPP) {
         const int x = __float_as_int(v);
-        if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
-        else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
+        if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+        else return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
     }
 #endif
     return __shfl_xor_sync(0xffffffffu, v, M);
@@ -927,52 +927,64 @@ bool query_swizzle_gfx906_device() {
 }
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
-// CUDA: the current device is below sm_75 (experimental build) or STRATA_ATTN_DAILY=1 (any card); HIP: it is gfx103x
-// (per device: a layer split can mix cards).
-// STRATA_ATTN_PRE75=0 turns PR #540's kernel off (A/B); on HIP =1 also runs it on another wave32 card.
-bool pre75_attn() {
+// CUDA: the current device is below sm_75 (experimental build) or STRATA_ATTN_DAILY=1 (any card).
+// HIP Wave32: returns 2 (NC=8, DPP) on gfx103x (RDNA2), 1 (NC=4, DPP) on gfx11xx (RDNA3/3.5 Strix Halo) and
+// gfx12xx (RDNA4 RX 9070) for high occupancy + 4x K/V MLP + register-only DPP reductions.
+// STRATA_ATTN_PRE75=0 turns it off (A/B); on HIP =4 forces NC=4, =8 or =1 forces NC=8/default on any wave32 card.
+int pre75_attn_mode() {
     static const int env = [] {
         const char* e = std::getenv("STRATA_ATTN_PRE75");
-        return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
+        if (e == nullptr || *e == '\0') return -1;
+        const int v = std::atoi(e);
+        if (v == 0) return 0;
+        if (v == 4) return 1;
+        if (v == 8) return 2;
+        return v > 0 ? 3 : -1;
     }();
-    if (env == 0) return false;
+    if (env == 0) return 0;
 #if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
-    return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless STRATA_ATTN_DAILY=1
+    return daily_attn() ? 1 : 0;
 #else
 #if !defined(__HIPCC__)
-    if (daily_attn()) return true;
+    if (daily_attn()) return 1;
 #endif
     static int cc[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
 #if defined(__HIPCC__)
-    if (cc[dev] == 0) {   // 2: gfx103x, 1: another card
+    if (env == 1 || env == 2) return env;
+    if (cc[dev] == 0) {   // 3: gfx103x (NC=8), 2: gfx11xx/gfx12xx (NC=4), 1: other
         hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        cc[dev] = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 2 : 1;
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return 0; }
+        if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) cc[dev] = 3;
+        else if (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) cc[dev] = 2;
+        else cc[dev] = 1;
     }
-    return env == 1 || cc[dev] == 2;
+    if (cc[dev] == 3) return 2;
+    if (cc[dev] == 2) return 1;
+    return env == 3 ? 1 : 0;
 #else
     if (cc[dev] == 0) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             cudaGetLastError();
-            return false;
+            return 0;
         }
         cc[dev] = 10 * major + minor;
     }
-    return cc[dev] < 75;
+    return cc[dev] < 75 ? 1 : 0;
 #endif
 #endif  // ready-made CUDA engine
 }
-// `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
+inline bool pre75_attn() { return pre75_attn_mode() != 0; }
+// `PRE` picks PR #540's kernel: 0 = default, 1 = NC=4 DPP (gfx11/gfx12) / NC=2 (CUDA), 2 = NC=8 DPP (gfx103x).
 #if defined(__HIPCC__)
-#define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
+#define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) == 2 ? attn_chunk_kernel_pre75<M, 8, true> : ((PRE) == 1 ? attn_chunk_kernel_pre75<M, 4, true> : attn_chunk_kernel<M>))
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
 #endif
-#define STRATA_ATTN_CHUNK(M) STRATA_ATTN_CHUNK_SEL(M, pre75_attn())
+#define STRATA_ATTN_CHUNK(M) STRATA_ATTN_CHUNK_SEL(M, pre75_attn_mode())
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) attn_chunk_kernel<M>
 #define STRATA_ATTN_CHUNK(M) attn_chunk_kernel<M>
@@ -1010,7 +1022,11 @@ int attn_merge_v2() {
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return env >= 0 ? env : 1;
+#else
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
+#endif
 }
 
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
@@ -1039,7 +1055,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
+    const int pre = kernel < 0 ? pre75_attn_mode() : (kernel == 1 ? (pre75_attn_mode() ? pre75_attn_mode() : 1) : 0);
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();
@@ -1173,10 +1189,21 @@ void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const ui
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }
+struct Q4PhotonSlotBanks {};
+struct Q4PhotonSlotMaxBlks {};
+struct Q4PhotonBank {};
 inline bool q4_photon_maybe_run_residual(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
                                          int64_t, const QsaShapes&, float*, float*, int64_t, int, cudaStream_t) {
     return false;
 }
+inline bool q4_photon_prepare_slots(const QsaAttnSlotPools&, int64_t, Q4PhotonSlotBanks&, Q4PhotonSlotMaxBlks&,
+                                    Q4PhotonBank*&) {
+    return false;
+}
+inline void q4_photon_run_residual_slots(const float*, const QsaAttnSlotPools&, const Q4PhotonSlotBanks&,
+                                         const Q4PhotonSlotMaxBlks&, const Q4PhotonBank*, const int32_t*,
+                                         const int32_t*, int64_t, const QsaShapes&, float*, float*, int64_t, int,
+                                         cudaStream_t) {}
 #endif
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -1201,7 +1228,6 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
-    if (q4_photon_active()) return false;
     if (n_q <= 0) return true;
     if (n_q > kQsaAttnMaxSlots) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
@@ -1216,12 +1242,20 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
+    const bool photon_on = q4_photon_active();
+    Q4PhotonSlotBanks photon_sb{};
+    Q4PhotonSlotMaxBlks photon_smax{};
+    Q4PhotonBank* photon_first = nullptr;
+    if (photon_on && !q4_photon_prepare_slots(pools, n_q, photon_sb, photon_smax, photon_first)) return false;
     const bool lane_cell = lane_cell_attn();
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    bool use_pre75 = false;
-    if (!lane_cell && pre75_attn()) {
-        if (!pre75_slots_on()) return false;
-        use_pre75 = true;
+    int pre75_mode = 0;
+    if (!lane_cell) {
+        const int pm = pre75_attn_mode();
+        if (pm != 0) {
+            if (!pre75_slots_on() && !photon_on) return false;
+            pre75_mode = pm;
+        }
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
@@ -1239,9 +1273,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    if (use_pre75) {
+    if (pre75_mode != 0) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_SLOTS_PRE75(M) attn_chunk_slots_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_SLOTS_PRE75(M) do { \
+            if (pre75_mode == 2) attn_chunk_slots_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+            else attn_chunk_slots_pre75_kernel<M, 4, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+        } while (0)
 #else
 #define STRATA_ATTN_SLOTS_PRE75(M) attn_chunk_slots_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
@@ -1267,8 +1304,13 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
 #undef STRATA_ATTN_SLOTS
     }
-    launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
-                 (unsigned) n_q, st);
+    if (photon_on) {
+        q4_photon_run_residual_slots(q, pools, photon_sb, photon_smax, photon_first, ids, steps, cap, s, scratch,
+                                     attn, n_q, kv_mode, st);
+    } else {
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                     (unsigned) n_q, st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
@@ -1303,16 +1345,19 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    bool use_pre75 = false;
-    if (!per_row && pre75_attn()) {
-        if (pre75_slots_on()) use_pre75 = true;
-        else per_row = true;
+    int pre75_mode = 0;
+    if (!per_row) {
+        const int pm = pre75_attn_mode();
+        if (pm != 0) {
+            if (pre75_slots_on()) pre75_mode = pm;
+            else per_row = true;
+        }
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
     per_row = true;
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    use_pre75 = false;
+    pre75_mode = 0;
 #endif
 #endif
     if (per_row) {
@@ -1323,9 +1368,12 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         return;
     }
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    if (use_pre75) {
+    if (pre75_mode != 0) {
 #if defined(__HIPCC__)
-#define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_ROWS_PRE75(M) do { \
+            if (pre75_mode == 2) attn_chunk_rows_pre75_kernel<M, 8, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+            else attn_chunk_rows_pre75_kernel<M, 4, true><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
+        } while (0)
 #else
 #define STRATA_ATTN_ROWS_PRE75(M) attn_chunk_rows_pre75_kernel<M, 2, false><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
