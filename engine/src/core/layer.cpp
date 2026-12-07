@@ -820,12 +820,10 @@ int64_t qsa_photon_offload_vram_cells() {
         return v <= 0 ? (int64_t) 0 : (int64_t) v;
     }();
     if (env_cells >= 0) return env_cells;
-    // Discrete GPU (!prop.integrated, e.g. RX 9070 over PCIe/OCuLink): keep a 4096-cell (~33.4 MiB across
-    // 10 k8v4 QSA layers) Hot-KV VRAM cache (kv_mode=1) so Sink/Recent/hot Top-K hits run at full VRAM/MALL
-    // bandwidth (1,267 GB/s) and Prefill stages 1 layer asynchronously into VRAM.
-    // Integrated UMA (prop.integrated != 0, e.g. Strix Halo): return 0 to read directly from mmap+hipHostRegister
-    // (907.6 GB/s with 32 MB MALL hit, 3.25x faster than hipMalloc 278.7 GB/s) with zero copy overhead.
-    return photon_offload_device_is_integrated() ? (int64_t) 0 : qsa_kv_resident_min();
+    if (photon_offload_device_is_integrated()) return 0;
+    const int tk = strata::kernels::q4_photon_topk_override();
+    const int64_t want = (tk > 0 && tk <= 512) ? (int64_t) 4096 : (int64_t) 8192;
+    return std::max(want, qsa_kv_resident_min());
 }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
