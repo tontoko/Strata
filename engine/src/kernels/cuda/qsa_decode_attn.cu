@@ -1147,11 +1147,12 @@ void q4_photon_configure(bool residual, float alpha, int topk) {
 }
 
 void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head_dim,
-                             const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size) {
+                             const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size,
+                             int64_t max_cells) {
     const auto& cfg = q4_photon_cfg();
     if (!cfg.residual && !cfg.pure) return;
     if (!page_table) return;
-    auto* b = q4_photon_reg().get_or_create(page_table, n_kv_heads, head_dim, G);
+    auto* b = q4_photon_reg().get_or_create(page_table, n_kv_heads, head_dim, G, max_cells);
     if (!b) return;
     b->host_k_f16 = host_k_f16;
     b->host_v_f16 = host_v_f16;
@@ -1168,7 +1169,7 @@ void q4_photon_configure(bool residual, float, int topk) {
         std::fprintf(stderr, "strata: --qsa-photon ignored (built without -DSTRATA_PHOTON=ON)\n");
     }
 }
-void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t) {}
+void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t, int64_t) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }

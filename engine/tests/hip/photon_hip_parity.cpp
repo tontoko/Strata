@@ -71,7 +71,7 @@ float f16_to_f32(uint16_t h) {
     return f;
 }
 
-bool run_case(bool host_offload) {
+bool run_case(bool host_offload, int n_q) {
     using namespace strata::kernels;
     const auto& g = strata::core::kCompiledGeometry;
     QsaShapes s{};
@@ -88,7 +88,6 @@ bool run_case(bool host_offload) {
     const int n_blks = 8;
     const int n_kv = n_blks * kBlk + 12;
     const int n_pages = (n_kv + (int) s.page_size - 1) / (int) s.page_size;
-    const int n_q = 2;
     const int cap = 256;
     const float alpha = 1.0f;
     const float scale = 1.0f / std::sqrt((float) kHD);
@@ -162,7 +161,7 @@ bool run_case(bool host_offload) {
     cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
 
     q4_photon_configure(true, alpha, 0);
-    q4_photon_register_pool(d_pt, n_kv_heads, kHD, nullptr, nullptr, s.page_size);
+    q4_photon_register_pool(d_pt, n_kv_heads, kHD, nullptr, nullptr, s.page_size, n_pages * s.page_size);
 
     QsaAttnPools pools{};
     pools.k_pool = d_k;
@@ -280,7 +279,7 @@ bool run_case(bool host_offload) {
     if (host_offload) { cudaFreeHost(hp_k); cudaFreeHost(hp_v); }
     else { cudaFree(d_k); cudaFree(d_v); }
 
-    std::printf("photon_hip_parity (host_offload=%d): max_abs=%.3e\n", (int) host_offload, max_abs);
+    std::printf("photon_hip_parity (host_offload=%d, n_q=%d): max_abs=%.3e\n", (int) host_offload, n_q, max_abs);
     return max_abs < 5e-3;
 }
 
@@ -292,8 +291,10 @@ int main() {
         std::printf("photon_hip_parity: no GPU device (skipping)\n");
         return 77;
     }
-    if (!run_case(false)) return 1;
-    if (!run_case(true)) return 1;
+    if (!run_case(false, 2)) return 1;
+    if (!run_case(true, 2)) return 1;
+    if (!run_case(false, 8)) return 1;
+    if (!run_case(true, 8)) return 1;
     std::printf("PASS photon_hip_parity (VRAM + host-pinned offload)\n");
     return 0;
 }

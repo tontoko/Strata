@@ -564,12 +564,115 @@ void test_q36_photon_parity() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Test 3: Q4 PHOTON hip-opt algorithm parity:
+//   - Per-split local coverage (SPLITS=16 and SPLITS=32) with 4-cell coalesced counting
+//   - Exact d_built[2] = {built_blks, last_n_kv} state machine (forward no-op vs rollback rebuild)
+// ---------------------------------------------------------------------------
+void test_q4_photon_opt_invariants() {
+    Rng rng;
+    const int n_pblks = 73;
+    const int width = 337;  // non-multiple of 4 to test tail path
+    std::vector<int32_t> q_ids(width);
+    // Mix of 4-aligned same-block runs (QSA 4-tok blocks), mixed runs, out-of-range, and -1 sentinels
+    int pos = 0;
+    while (pos + 4 <= width - 5) {
+        const int mode = (int) (rng.next() % 5);
+        if (mode < 3) {
+            const int blk = (int) (rng.next() % (n_pblks + 3));
+            const int base = blk * 64 + (int) (rng.next() % 15) * 4;
+            for (int k = 0; k < 4; ++k) q_ids[pos + k] = base + k;
+        } else if (mode == 3) {
+            for (int k = 0; k < 4; ++k) q_ids[pos + k] = (int) (rng.next() % ((n_pblks + 2) * 64));
+        } else {
+            q_ids[pos + 0] = -1;
+            q_ids[pos + 1] = (int) (rng.next() % (n_pblks * 64));
+            q_ids[pos + 2] = -1;
+            q_ids[pos + 3] = (int) (rng.next() % (n_pblks * 64));
+        }
+        pos += 4;
+    }
+    while (pos < width) {
+        q_ids[pos++] = (int) (rng.next() % (n_pblks * 64));
+    }
+
+    // Reference full coverage array
+    std::vector<uint32_t> ref_cnt(n_pblks, 0u);
+    for (int i = 0; i < width; ++i) {
+        if (q_ids[i] >= 0 && (q_ids[i] >> 6) < n_pblks) ref_cnt[q_ids[i] >> 6]++;
+    }
+
+    // Verify per-split local counting with 4-cell coalescing for both SPLITS=16 and SPLITS=32
+    for (int splits : {16, 32}) {
+        const int shift = (splits == 32) ? 5 : 4;
+        const int width4 = width & ~3;
+        for (int split = 0; split < splits; ++split) {
+            const int n_local = (split < n_pblks) ? (((n_pblks - 1 - split) >> shift) + 1) : 0;
+            std::vector<uint32_t> s_cnt(n_local, 0u);
+            for (int i = 0; i < width4; i += 4) {
+                const int c0 = q_ids[i], c1 = q_ids[i + 1], c2 = q_ids[i + 2], c3 = q_ids[i + 3];
+                if ((c0 | c1 | c2 | c3) >= 0) {
+                    const int b0 = c0 >> 6, b1 = c1 >> 6, b2 = c2 >> 6, b3 = c3 >> 6;
+                    if (b0 == b1 && b0 == b2 && b0 == b3) {
+                        if (b0 < n_pblks && (b0 & (splits - 1)) == split) {
+                            s_cnt[b0 >> shift] += 4u;
+                        }
+                        continue;
+                    }
+                }
+                const int cs[4] = {c0, c1, c2, c3};
+                for (int k = 0; k < 4; ++k) {
+                    if (cs[k] >= 0) {
+                        const int b = cs[k] >> 6;
+                        if (b < n_pblks && (b & (splits - 1)) == split) s_cnt[b >> shift] += 1u;
+                    }
+                }
+            }
+            for (int i = width4; i < width; ++i) {
+                const int c = q_ids[i];
+                if (c >= 0) {
+                    const int b = c >> 6;
+                    if (b < n_pblks && (b & (splits - 1)) == split) s_cnt[b >> shift] += 1u;
+                }
+            }
+            for (int li = 0; li < n_local; ++li) {
+                const int blk = split + (li << shift);
+                check(s_cnt[li] == ref_cnt[blk], "per-split 4-cell coalesced count must match reference exactly");
+            }
+        }
+    }
+
+    // Verify d_built[2] = {built, last_nkv} state machine
+    auto sync_range = [](int built, int last_nkv, int n_kv, int max_blks, int& out_start, int& out_target) -> bool {
+        int target = std::min(max_blks, n_kv / kBlk);
+        int start = built;
+        if (built == 0 || target < built) {
+            start = (built == 0) ? 0 : std::max(0, target - 1);
+        } else if (target == built) {
+            if (target > 0 && n_kv <= last_nkv) start = target - 1;
+            else return false;  // true no-op
+        }
+        out_start = start;
+        out_target = target;
+        return start < target;
+    };
+    int s = 0, t = 0;
+    check(sync_range(0, 0, 130, 512, s, t) && s == 0 && t == 2, "initial build must build [0, 2)");
+    check(!sync_range(2, 130, 131, 512, s, t), "forward step within same block (n_kv%64<8) must be a no-op");
+    check(sync_range(2, 131, 130, 512, s, t) && s == 1 && t == 2, "rollback within same target must rebuild last block");
+    check(sync_range(2, 131, 192, 512, s, t) && s == 2 && t == 3, "crossing block boundary must build only [2, 3)");
+    check(sync_range(3, 192, 128, 512, s, t) && s == 1 && t == 2, "rollback across boundary must rebuild [1, 2)");
+    std::printf("PASS q4_photon_opt_invariants (SPLITS=16/32 coalesced count + d_built rollback)\n");
+}
+
 }  // namespace
 
 int main() {
     test_q4_photon_parity(8);   // Qwen4 / q4_lite (H=16, HKV=2 -> G=8)
     test_q4_photon_parity(12);  // Flash-Next (G=12)
     test_q36_photon_parity();   // Qwen3.6 / strata-q36
+    test_q4_photon_opt_invariants();
     std::printf("ALL PHOTON PARITY TESTS PASSED\n");
     return 0;
 }

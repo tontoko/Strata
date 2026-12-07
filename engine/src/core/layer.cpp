@@ -1032,7 +1032,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (ring_cells == 0) {
         strata::kernels::q4_photon_register_pool(
             st.page_table, (int) s.n_head_kv, (int) s.head_dim,
-            st.host.k_pool, st.host.v_pool, s.page_size);
+            st.host.k_pool, st.host.v_pool, s.page_size, st.max_cells);
     }
     return c.used;
 }
