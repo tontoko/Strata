@@ -108,11 +108,16 @@ inline const Q4PhotonCfg& q4_photon_cfg() {
 
 // Concurrent auxiliary stream overlap between QSA raw chunk attention and PHOTON Hopfield atom scan
 // inside CUDA/HIP Graphs (fork via ev_fork, join via ev_done before q4_photon_merge_kernel).
-// Default ON; set STRATA_PHOTON_OVERLAP=0 to force sequential execution on the main stream (A/B).
+// On ROCm HIP Graphs (gfx1201), cross-stream event fork/join inside captured graphs stalls AQL queues
+// (2.8x slower decode), so HIP defaults OFF (opt-in via STRATA_PHOTON_OVERLAP=1); CUDA defaults ON.
 inline bool q4_photon_overlap_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_PHOTON_OVERLAP");
+#if defined(__HIPCC__)
+        return (e != nullptr && e[0] == '1' && e[1] == '\0');
+#else
         return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+#endif
     }();
     return on;
 }
