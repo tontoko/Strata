@@ -1,0 +1,299 @@
+// tests/hip/photon_hip_parity.cpp - Live GPU numerical parity test for Q4 PHOTON
+// Zero-Drop QSA residual (#8511) and host-pinned KV offload (#8510) on AMD HIP
+// (gfx1151 Strix Halo, gfx1201 RX 9070, Wave32/Wave64).
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/core/geometry.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+constexpr int kHD = 256;
+constexpr int kBlk = 64;
+constexpr int kM = 2;
+
+struct Rng {
+    uint64_t s = 0x517cc1b727220a95ULL;
+    uint64_t next() {
+        uint64_t x = s;
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+        s = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    float uniform(float lo, float hi) {
+        const double u = (double) (next() >> 11) * (1.0 / 9007199254740992.0);
+        return (float) (lo + (hi - lo) * u);
+    }
+};
+
+uint16_t f32_to_f16(float f) {
+    uint32_t u = 0; std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = (int32_t) ((u >> 23) & 0xffu) - 127;
+    uint32_t mant = u & 0x007fffffu;
+    if (exp == 128) return (uint16_t) (sign | 0x7c00u | (mant ? 0x0200u : 0u));
+    if (exp > 15) return (uint16_t) (sign | 0x7c00u);
+    if (exp >= -14) {
+        const uint32_t h_exp = (uint32_t) (exp + 15) << 10;
+        const uint32_t rb = (mant >> 12) & 1u, st = (mant & 0x0fffu) != 0u ? 1u : 0u;
+        uint32_t hm = mant >> 13;
+        if (rb && (st || (hm & 1u))) ++hm;
+        return (uint16_t) (sign | (h_exp + hm));
+    }
+    if (exp >= -24) { mant |= 0x00800000u; return (uint16_t) (sign | (mant >> ((uint32_t) (-14 - exp) + 13))); }
+    return (uint16_t) sign;
+}
+
+float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) u = sign;
+        else {
+            int e = -14; uint32_t m = mant;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            u = sign | ((uint32_t) (e + 127) << 23) | ((m & 0x03ffu) << 13);
+        }
+    } else if (exp == 31) u = sign | 0x7f800000u | (mant << 13);
+    else u = sign | ((exp + 112u) << 23) | (mant << 13);
+    float f = 0.0f; std::memcpy(&f, &u, 4);
+    return f;
+}
+
+bool run_case(bool host_offload) {
+    using namespace strata::kernels;
+    const auto& g = strata::core::kCompiledGeometry;
+    QsaShapes s{};
+    s.n_head = g.n_head;
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    s.page_size = 4;
+    s.idx_block = 4;
+    s.idx_top_k = 2048;
+
+    const int n_kv_heads = (int) s.n_head_kv;
+    const int n_head = (int) s.n_head;
+    const int G = n_head / n_kv_heads;
+    const int n_blks = 8;
+    const int n_kv = n_blks * kBlk + 12;
+    const int n_pages = (n_kv + (int) s.page_size - 1) / (int) s.page_size;
+    const int n_q = 2;
+    const int cap = 256;
+    const float alpha = 1.0f;
+    const float scale = 1.0f / std::sqrt((float) kHD);
+
+    Rng rng;
+    const size_t kv_rows = (size_t) n_pages * n_kv_heads * s.page_size;
+    std::vector<uint16_t> h_k(kv_rows * kHD, 0), h_v(kv_rows * kHD, 0);
+    for (int cell = 0; cell < n_kv; ++cell) {
+        const int pg = cell / (int) s.page_size;
+        const int off = cell % (int) s.page_size;
+        for (int kvh = 0; kvh < n_kv_heads; ++kvh) {
+            const size_t row = ((size_t) pg * n_kv_heads + kvh) * s.page_size + off;
+            for (int d = 0; d < kHD; ++d) {
+                h_k[row * kHD + d] = f32_to_f16(rng.uniform(-0.7f, 0.7f));
+                h_v[row * kHD + d] = f32_to_f16(rng.uniform(-0.7f, 0.7f));
+            }
+        }
+    }
+    std::vector<float> h_q((size_t) n_q * n_head * kHD);
+    for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+
+    std::vector<int32_t> h_pt(n_pages);
+    for (int i = 0; i < n_pages; ++i) h_pt[i] = i;
+
+    std::vector<int32_t> h_ids((size_t) n_q * cap, -1);
+    std::vector<int32_t> h_steps((size_t) n_q * kStepCount, 0);
+    for (int qi = 0; qi < n_q; ++qi) {
+        int w = 0;
+        for (int i = 0; i < 64; ++i) h_ids[(size_t) qi * cap + w++] = i;              // blk 0 full
+        for (int i = 0; i < 32; ++i) h_ids[(size_t) qi * cap + w++] = 64 + i * 2;     // blk 1 half
+        for (int i = 0; i < 12; ++i) h_ids[(size_t) qi * cap + w++] = n_blks * 64 + i;
+        h_steps[(size_t) qi * kStepCount + kStepPos] = n_kv - 1;
+        h_steps[(size_t) qi * kStepCount + kStepNKv] = n_kv;
+        h_steps[(size_t) qi * kStepCount + kStepNBid] = n_kv / (int) s.idx_block;
+        h_steps[(size_t) qi * kStepCount + kStepWidth] = w;
+    }
+
+    // Allocate device / host-mapped KV pools
+    uint16_t *d_k = nullptr, *d_v = nullptr;
+    void *hp_k = nullptr, *hp_v = nullptr;
+    const size_t kv_bytes = kv_rows * kHD * sizeof(uint16_t);
+    if (host_offload) {
+        if (cudaHostAlloc(&hp_k, kv_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc(&hp_v, kv_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_k, hp_k, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_v, hp_v, 0) != cudaSuccess) {
+            std::fprintf(stderr, "photon_hip_parity: host offload alloc failed\n");
+            return false;
+        }
+        std::memcpy(hp_k, h_k.data(), kv_bytes);
+        std::memcpy(hp_v, h_v.data(), kv_bytes);
+    } else {
+        cudaMalloc(&d_k, kv_bytes);
+        cudaMalloc(&d_v, kv_bytes);
+        cudaMemcpy(d_k, h_k.data(), kv_bytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v, h_v.data(), kv_bytes, cudaMemcpyHostToDevice);
+    }
+
+    int32_t *d_pt = nullptr, *d_ids = nullptr, *d_steps = nullptr;
+    float *d_q = nullptr, *d_scratch = nullptr, *d_attn = nullptr;
+    const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap, s);
+    cudaMalloc(&d_pt, n_pages * sizeof(int32_t));
+    cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t));
+    cudaMalloc(&d_steps, h_steps.size() * sizeof(int32_t));
+    cudaMalloc(&d_q, h_q.size() * sizeof(float));
+    cudaMalloc(&d_scratch, (size_t) n_q * scr_f * sizeof(float));
+    cudaMalloc(&d_attn, h_q.size() * sizeof(float));
+    cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    q4_photon_configure(true, alpha, 0);
+    q4_photon_register_pool(d_pt, n_kv_heads, kHD, nullptr, nullptr, s.page_size);
+
+    QsaAttnPools pools{};
+    pools.k_pool = d_k;
+    pools.v_pool = d_v;
+    pools.page_table = d_pt;
+    qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_scratch, d_attn, n_q, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<float> h_out(h_q.size());
+    cudaMemcpy(h_out.data(), d_attn, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    // CPU reference
+    auto kv_at = [&](const std::vector<uint16_t>& buf, int cell, int kvh, int d) -> float {
+        const size_t row = ((size_t) (cell / (int) s.page_size) * n_kv_heads + kvh) * s.page_size + (cell % (int) s.page_size);
+        return f16_to_f32(buf[row * kHD + d]);
+    };
+    std::vector<uint16_t> ak((size_t) n_blks * n_kv_heads * kM * kHD);
+    std::vector<uint16_t> av((size_t) n_blks * n_kv_heads * kM * kHD);
+    std::vector<float> alw((size_t) n_blks * n_kv_heads * kM);
+    for (int blk = 0; blk < n_blks; ++blk) {
+        for (int kvh = 0; kvh < n_kv_heads; ++kvh) {
+            const int c0 = blk * kBlk;
+            float mu[kHD] = {};
+            for (int i = 0; i < kBlk; ++i)
+                for (int d = 0; d < kHD; ++d) mu[d] += kv_at(h_k, c0 + i, kvh, d) / (float) kBlk;
+            float best_d2 = -1.0f; int best_i = 0;
+            for (int i = 0; i < kBlk; ++i) {
+                float tot = 0.0f;
+                for (int d = 0; d < kHD; ++d) { const float df = kv_at(h_k, c0 + i, kvh, d) - mu[d]; tot += df * df; }
+                if (tot > best_d2) { best_d2 = tot; best_i = i; }
+            }
+            uint64_t mask = 0ULL;
+            for (int i = 0; i < kBlk; ++i) {
+                float dot = 0.0f;
+                for (int d = 0; d < kHD; ++d)
+                    dot += (kv_at(h_k, c0 + i, kvh, d) - mu[d]) * (kv_at(h_k, c0 + best_i, kvh, d) - mu[d]);
+                if (dot >= 0.0f) mask |= (1ULL << i);
+            }
+            const int cnt1 = __builtin_popcountll(mask), cnt0 = kBlk - cnt1;
+            const size_t base = ((size_t) blk * n_kv_heads + kvh) * kM;
+            for (int d = 0; d < kHD; ++d) {
+                float k0 = 0, k1 = 0, v0 = 0, v1 = 0;
+                for (int i = 0; i < kBlk; ++i) {
+                    const float kv = kv_at(h_k, c0 + i, kvh, d), vv = kv_at(h_v, c0 + i, kvh, d);
+                    if ((mask >> i) & 1ULL) { k1 += kv; v1 += vv; } else { k0 += kv; v0 += vv; }
+                }
+                ak[(base + 0) * kHD + d] = f32_to_f16(cnt0 ? k0 / cnt0 : 0.f);
+                av[(base + 0) * kHD + d] = f32_to_f16(cnt0 ? v0 / cnt0 : 0.f);
+                ak[(base + 1) * kHD + d] = f32_to_f16(cnt1 ? k1 / cnt1 : 0.f);
+                av[(base + 1) * kHD + d] = f32_to_f16(cnt1 ? v1 / cnt1 : 0.f);
+            }
+            alw[base + 0] = cnt0 ? std::log((float) cnt0) : -1e20f;
+            alw[base + 1] = cnt1 ? std::log((float) cnt1) : -1e20f;
+        }
+    }
+
+    double max_abs = 0.0;
+    for (int qi = 0; qi < n_q; ++qi) {
+        const int width = h_steps[(size_t) qi * kStepCount + kStepWidth];
+        std::vector<int> cov(n_blks, 0);
+        for (int i = 0; i < width; ++i) {
+            const int cell = h_ids[(size_t) qi * cap + i];
+            if (cell >= 0 && (cell >> 6) < n_blks) cov[cell >> 6]++;
+        }
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / G;
+            const float* qp = &h_q[((size_t) qi * n_head + h) * kHD];
+            std::vector<double> lg;
+            std::vector<std::vector<double>> vs;
+            for (int i = 0; i < width; ++i) {
+                const int cell = h_ids[(size_t) qi * cap + i];
+                double dot = 0.0;
+                for (int d = 0; d < kHD; ++d) dot += (double) qp[d] * (double) kv_at(h_k, cell, kvh, d);
+                lg.push_back(dot * scale);
+                std::vector<double> vr(kHD);
+                for (int d = 0; d < kHD; ++d) vr[d] = (double) kv_at(h_v, cell, kvh, d);
+                vs.push_back(std::move(vr));
+            }
+            for (int blk = 0; blk < n_blks; ++blk) {
+                const int rem = kBlk - cov[blk];
+                if (rem <= 0) continue;
+                const double log_adj = std::log((double) alpha) + std::log((double) rem / (double) kBlk);
+                const size_t base = ((size_t) blk * n_kv_heads + kvh) * kM;
+                for (int a = 0; a < kM; ++a) {
+                    const double lw = (double) alw[base + a] + log_adj;
+                    if (lw <= -1e10) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < kHD; ++d) dot += (double) qp[d] * (double) f16_to_f32(ak[(base + a) * kHD + d]);
+                    lg.push_back(dot * scale + lw);
+                    std::vector<double> vr(kHD);
+                    for (int d = 0; d < kHD; ++d) vr[d] = (double) f16_to_f32(av[(base + a) * kHD + d]);
+                    vs.push_back(std::move(vr));
+                }
+            }
+            double mx = -1e300;
+            for (double x : lg) mx = std::max(mx, x);
+            double den = 0.0;
+            std::vector<double> ref(kHD, 0.0);
+            for (size_t i = 0; i < lg.size(); ++i) {
+                const double w = std::exp(lg[i] - mx);
+                den += w;
+                for (int d = 0; d < kHD; ++d) ref[d] += w * vs[i][d];
+            }
+            const float* got = &h_out[((size_t) qi * n_head + h) * kHD];
+            for (int d = 0; d < kHD; ++d) {
+                max_abs = std::max(max_abs, std::fabs((double) got[d] - ref[d] / den));
+            }
+        }
+    }
+
+    q4_photon_invalidate_pool(d_pt, nullptr);
+    q4_photon_configure(false, 1.0f, 0);
+    cudaFree(d_pt); cudaFree(d_ids); cudaFree(d_steps);
+    cudaFree(d_q); cudaFree(d_scratch); cudaFree(d_attn);
+    if (host_offload) { cudaFreeHost(hp_k); cudaFreeHost(hp_v); }
+    else { cudaFree(d_k); cudaFree(d_v); }
+
+    std::printf("photon_hip_parity (host_offload=%d): max_abs=%.3e\n", (int) host_offload, max_abs);
+    return max_abs < 5e-3;
+}
+
+}  // namespace
+
+int main() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        std::printf("photon_hip_parity: no GPU device (skipping)\n");
+        return 77;
+    }
+    if (!run_case(false)) return 1;
+    if (!run_case(true)) return 1;
+    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload)\n");
+    return 0;
+}

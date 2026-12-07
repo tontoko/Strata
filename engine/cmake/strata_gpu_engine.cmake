@@ -256,6 +256,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # plan v0.3 P6: the GGUF block layouts and codebook grids for the i-quant formats (third_party/ggml/ggml-common.h forwards to include/strata/quant/strata-quant-common.h)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
+  if(STRATA_PHOTON AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+    target_compile_definitions(strata_kernels PRIVATE STRATA_PHOTON=1)
+  endif()
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -571,6 +574,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
+  if(STRATA_PHOTON AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+    target_compile_definitions(strata_qwen35 PRIVATE STRATA_PHOTON=1)
+  endif()
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
@@ -600,6 +606,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)
     list(APPEND _strata_hip_tests hip_q2_zero)
+    if(STRATA_PHOTON)
+      add_executable(hip_photon_parity tests/hip/photon_hip_parity.cpp)
+      target_link_libraries(hip_photon_parity PRIVATE strata_kernels strata_hip_runtime)
+      add_test(NAME hip_photon_parity COMMAND hip_photon_parity)
+      set_tests_properties(hip_photon_parity PROPERTIES SKIP_RETURN_CODE 77)
+      list(APPEND _strata_hip_tests hip_photon_parity)
+    endif()
     # the QSA layer's fused norm + rope (rms_rope_rows, STRATA_QSA_FUSE_NR) against split_q + rms_rows + rope, bit for bit over the
     # whole output; and the gfx11 prompt GEMMs' full-output coverage (every element written, sampled rows against FP64).
     # GPU, synthetic, no model; exit 77 without a gfx11 device.

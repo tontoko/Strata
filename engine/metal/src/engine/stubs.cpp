@@ -371,3 +371,11 @@ namespace strata::prefill { void swiglu_interleaved(const float * p0, uint16_t *
 namespace strata::prefill { void swiglu_pair(const float * p0, const float * p1, uint16_t * p2, int64_t p3, void * p4) { strata::metal_engine::missing("strata::prefill::swiglu_pair"); } }
 namespace strata::prefill { void to_bf16(const float * p0, uint16_t * p1, int64_t p2, void * p3, uint16_t * p4) { strata::metal_engine::missing("strata::prefill::to_bf16"); } }
 namespace strata::prefill { void to_f16(const float * p0, uint16_t * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::prefill::to_f16"); } }
+
+namespace strata::kernels {
+void q4_photon_configure(bool, float, int) {}
+void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t) {}
+void q4_photon_invalidate_pool(const int32_t*, void*) {}
+int q4_photon_topk_override() { return 0; }
+bool q4_photon_active() { return false; }
+}

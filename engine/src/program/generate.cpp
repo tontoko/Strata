@@ -73,6 +73,7 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -829,6 +830,10 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    bool qsa_photon = false;           ///< opt-in PHOTON-Hopfield Zero-Drop QSA residual (--qsa-photon)
+    float qsa_photon_alpha = 1.0f;     ///< Hopfield residual weight scale (--qsa-photon-alpha)
+    int qsa_photon_topk = 0;           ///< optional QSA selection budget override (--qsa-photon-topk)
+    bool photon_offload = false;       ///< opt-in PHOTON host-pinned KV offload for QSA layers (--photon-offload)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -1241,6 +1246,10 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --qsa-photon         opt-in PHOTON-Hopfield Zero-Drop QSA residual (m=2 atoms for unselected blocks)\n"
+                 "  --qsa-photon-alpha F Hopfield residual weight scale (default 1.0)\n"
+                 "  --qsa-photon-topk N  override QSA raw selection budget (default 0 = model top_k 2048)\n"
+                 "  --photon-offload     place raw QSA KV pools in pinned host-mapped RAM (keeps Hopfield atoms in VRAM)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -4045,6 +4054,10 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--qsa-photon") o.qsa_photon = true;
+        else if (a == "--qsa-photon-alpha") o.qsa_photon_alpha = std::strtof(next("--qsa-photon-alpha"), nullptr);
+        else if (a == "--qsa-photon-topk") o.qsa_photon_topk = std::atoi(next("--qsa-photon-topk"));
+        else if (a == "--photon-offload") o.photon_offload = true;
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -5188,6 +5201,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::qsa_set_photon_offload(o.photon_offload);
+    strata::kernels::q4_photon_configure(o.qsa_photon, o.qsa_photon_alpha, o.qsa_photon_topk);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -7878,7 +7893,7 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool on = asked && !multi_gpu && o.kv_resident <= 0 && !o.photon_offload &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range

@@ -240,6 +240,9 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// PHOTON host-pinned KV offload (--photon-offload): raw K/V pools live in pinned host-mapped memory
+    /// (identity page_table, zero-copy device alias), keeping VRAM free for experts and Hopfield atoms.
+    bool kv_photon_offload = false;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -290,6 +293,10 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// PHOTON host-pinned KV offload (--photon-offload): place raw QSA K/V pools in pinned host-mapped RAM
+/// (mode-0 identity mapping, main QSA layers only), freeing raw KV VRAM while keeping Hopfield atoms in VRAM.
+void qsa_set_photon_offload(bool enabled);
+bool qsa_photon_offload();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

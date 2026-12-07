@@ -572,6 +572,7 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
+bool g_kv_photon_offload = false;
 uint64_t g_kv_host_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
@@ -767,6 +768,11 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+void qsa_set_photon_offload(bool enabled) {
+    g_kv_photon_offload = enabled;
+    if (enabled) std::fprintf(stderr, "strata: PHOTON host-pinned KV offload active for QSA layers\n");
+}
+bool qsa_photon_offload() { return g_kv_photon_offload; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
 // skip off, 2 requests at 128K, 20K- and 8K-token prompts; setup still writes 32768, fit_start walks 20480 / 8192 / 4096 only on a card that is short).  STRATA_KV_RESIDENT_MIN=N overrides (the
@@ -789,7 +795,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
+    const bool photon_offload = g_kv_photon_offload && p.mode == 0 && ring_cells == 0;
+    if (!(g_kv_elastic && p.mode == 0) && !photon_offload)   // elastic or host-offloaded K/V pools are outside the VRAM arena
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
@@ -825,7 +832,45 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
-    if (g_kv_elastic && p.mode == 0) {
+    const bool photon_offload = g_kv_photon_offload && p.mode == 0 && ring_cells == 0;
+    st.kv_photon_offload = photon_offload;
+    uint8_t* photon_host_cpu = nullptr;
+    uint8_t* photon_host_dev = nullptr;
+    size_t photon_host_bytes = 0;
+    if (photon_offload) {
+        const uint64_t bytes = kv_pool_bytes(s, p.slots, st.kv_hybrid, st.kv_int8) + 4 * 256;
+        uint8_t* h = nullptr;
+        uint8_t* d = nullptr;
+        if ((h = kv_host_alloc(bytes)) == nullptr ||
+            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+            std::fprintf(stderr, "strata: --photon-offload: cannot pin %.2f GiB of host RAM for a QSA layer's KV "
+                         "(%.2f GiB pinned so far)\n", (double) bytes / 1073741824.0,
+                         (double) g_kv_host_bytes / 1073741824.0);
+            return 0;
+        }
+        std::memset(h, 0, (size_t) bytes);
+        g_kv_host_bytes += bytes;
+        photon_host_cpu = h;
+        photon_host_dev = d;
+        photon_host_bytes = (size_t) bytes;
+        Cursor hc{d};
+        if (st.kv_hybrid) {
+            st.k_q = hc.take<int8_t>(rows * s.head_dim);
+            st.k_scale = hc.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            st.v_q4 = hc.take<uint8_t>(rows * q4_row);
+        } else if (st.kv_q4) {
+            st.k_q4 = hc.take<uint8_t>(rows * q4_row);
+            st.v_q4 = hc.take<uint8_t>(rows * q4_row);
+        } else if (st.kv_int8) {
+            st.k_q = hc.take<int8_t>(rows * s.head_dim);
+            st.v_q = hc.take<int8_t>(rows * s.head_dim);
+            st.k_scale = hc.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            st.v_scale = hc.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+        } else {
+            st.k_pool = hc.take<uint16_t>(rows * s.head_dim);
+            st.v_pool = hc.take<uint16_t>(rows * s.head_dim);
+        }
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
@@ -919,9 +964,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
-    st.host_cpu_base = nullptr;
-    st.host_device_base = nullptr;
-    st.host_allocation_bytes = 0;
+    st.host_cpu_base = photon_host_cpu;
+    st.host_device_base = photon_host_dev;
+    st.host_allocation_bytes = photon_host_bytes;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
@@ -984,6 +1029,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     cudaDeviceSynchronize();
+    if (ring_cells == 0) {
+        strata::kernels::q4_photon_register_pool(
+            st.page_table, (int) s.n_head_kv, (int) s.head_dim,
+            st.host.k_pool, st.host.v_pool, s.page_size);
+    }
     return c.used;
 }
 
@@ -993,6 +1043,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    if (!st.kv_photon_offload) {
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -1009,6 +1060,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
+    }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
@@ -1016,6 +1068,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    strata::kernels::q4_photon_invalidate_pool(st.page_table, stream);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

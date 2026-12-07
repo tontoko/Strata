@@ -1,0 +1,575 @@
+// tests/core/photon_parity_test.cpp - CPU reference & numerical parity test for
+// Q4 PHOTON Zero-Drop QSA residual (#8511) and Q36 PHOTON Hierarchical KV (#8510),
+// including Wave32/Wave64 32-lane sub-warp butterfly reduction parity (no GPU required).
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kHD = 256;
+constexpr int kBlk = 64;
+constexpr int kM = 2;
+constexpr int kQ4Splits = 32;
+constexpr int kQ36Splits = 96;
+
+// Deterministic PRNG (xorshift64*)
+struct Rng {
+    uint64_t s = 0x9e3779b97f4a7c15ULL;
+    uint64_t next() {
+        uint64_t x = s;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    float uniform(float lo, float hi) {
+        const double u = (double) (next() >> 11) * (1.0 / 9007199254740992.0);
+        return (float) (lo + (hi - lo) * u);
+    }
+};
+
+// IEEE-754 binary16 round-to-nearest-even helpers (portable, matches GPU __float2half/__half2float)
+uint16_t f32_to_f16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = (int32_t) ((u >> 23) & 0xffu) - 127;
+    uint32_t mant = u & 0x007fffffu;
+    if (exp == 128) {
+        return (uint16_t) (sign | 0x7c00u | (mant ? 0x0200u : 0u));
+    }
+    if (exp > 15) return (uint16_t) (sign | 0x7c00u);
+    if (exp >= -14) {
+        const uint32_t h_exp = (uint32_t) (exp + 15) << 10;
+        const uint32_t round_bit = (mant >> 12) & 1u;
+        const uint32_t sticky = (mant & 0x0fffu) != 0u ? 1u : 0u;
+        uint32_t h_mant = mant >> 13;
+        if (round_bit && (sticky || (h_mant & 1u))) ++h_mant;
+        return (uint16_t) (sign | (h_exp + h_mant));
+    }
+    if (exp >= -24) {
+        mant |= 0x00800000u;
+        const uint32_t shift = (uint32_t) (-14 - exp);
+        const uint32_t h_mant = mant >> (shift + 13);
+        return (uint16_t) (sign | h_mant);
+    }
+    return (uint16_t) sign;
+}
+
+float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            int e = -14;
+            uint32_t m = mant;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03ffu;
+            u = sign | ((uint32_t) (e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7f800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// Simulate explicit 32-lane sub-warp butterfly sum (__shfl_xor(v, off, 32))
+// across either Wave32 (wavefront=32) or Wave64 (wavefront=64) execution.
+// Because width=32 partitions any wavefront into independent 32-lane sub-warps,
+// Wave32 and Wave64 must produce bit-identical results.
+void sim_subwarp32_sum(float vals[256], int wavefront_size) {
+    const int n_waves = 256 / wavefront_size;
+    for (int w = 0; w < n_waves; ++w) {
+        const int wbase = w * wavefront_size;
+        for (int off = 16; off > 0; off >>= 1) {
+            float tmp[64];
+            for (int l = 0; l < wavefront_size; ++l) {
+                const int sub_base = (l & ~31);
+                const int partner = sub_base + ((l & 31) ^ off);
+                tmp[l] = vals[wbase + l] + vals[wbase + partner];
+            }
+            for (int l = 0; l < wavefront_size; ++l) vals[wbase + l] = tmp[l];
+        }
+    }
+}
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Q4 PHOTON Zero-Drop QSA residual parity (FP64 ref vs kernel algorithm,
+//         Wave32 & Wave64 sub-warp parity, coverage subtraction, alpha scaling)
+// ---------------------------------------------------------------------------
+void test_q4_photon_parity(int G) {
+    Rng rng;
+    const int n_kv_heads = 2;
+    const int n_head = n_kv_heads * G;
+    const int n_blks = 12;          // 768 tokens -> 12 full 64-tok blocks
+    const int n_kv = n_blks * kBlk + 19;
+    const int n_q = 4;
+    const int cap = 256;
+    const float scale = 1.0f / std::sqrt((float) kHD);
+    const float alpha = 0.85f;
+    const float log_alpha = std::log(alpha);
+
+    // Generate FP16-rounded K, V [n_kv, n_kv_heads, kHD]
+    std::vector<float> K((size_t) n_kv * n_kv_heads * kHD);
+    std::vector<float> V((size_t) n_kv * n_kv_heads * kHD);
+    for (float& x : K) x = f16_to_f32(f32_to_f16(rng.uniform(-0.8f, 0.8f)));
+    for (float& x : V) x = f16_to_f32(f32_to_f16(rng.uniform(-0.8f, 0.8f)));
+
+    // Generate Q [n_q, n_head, kHD]
+    std::vector<float> Q((size_t) n_q * n_head * kHD);
+    for (float& x : Q) x = rng.uniform(-0.5f, 0.5f);
+
+    // Build synthetic QSA selections covering:
+    // - block 0: 100% covered (64/64 -> rem=0, must be skipped)
+    // - block 1: 50% covered (32/64 -> rem=32, log_adj = log_alpha + log(0.5))
+    // - block 2: 25% covered (16/64 -> rem=48)
+    // - blocks 3..10: 0% covered (0/64 -> rem=64)
+    // - block 11: 100% covered + tail 19 tokens
+    std::vector<int32_t> ids((size_t) n_q * cap, -1);
+    std::vector<int> widths(n_q, 0);
+    for (int qi = 0; qi < n_q; ++qi) {
+        int w = 0;
+        for (int i = 0; i < 64; ++i) ids[(size_t) qi * cap + w++] = i;              // blk 0 full
+        for (int i = 0; i < 32; ++i) ids[(size_t) qi * cap + w++] = 64 + i * 2;     // blk 1 half
+        for (int i = 0; i < 16; ++i) ids[(size_t) qi * cap + w++] = 128 + i * 4;    // blk 2 quarter
+        for (int i = 0; i < 64; ++i) ids[(size_t) qi * cap + w++] = 11 * 64 + i;    // blk 11 full
+        for (int i = 0; i < 19; ++i) ids[(size_t) qi * cap + w++] = 12 * 64 + i;    // tail
+        widths[qi] = w;
+    }
+
+    // Step 1: Build Hopfield atoms with Wave32 and Wave64 simulation and verify bit-identical atoms
+    auto build_atoms = [&](int wave_size, std::vector<uint16_t>& ak, std::vector<uint16_t>& av, std::vector<float>& alw) {
+        ak.assign((size_t) n_blks * n_kv_heads * kM * kHD, 0);
+        av.assign((size_t) n_blks * n_kv_heads * kM * kHD, 0);
+        alw.assign((size_t) n_blks * n_kv_heads * kM, -1e20f);
+        for (int blk = 0; blk < n_blks; ++blk) {
+            for (int kvh = 0; kvh < n_kv_heads; ++kvh) {
+                const int c0 = blk * kBlk;
+                float mu[kHD] = {};
+                for (int i = 0; i < kBlk; ++i) {
+                    const float* kp = &K[((size_t) (c0 + i) * n_kv_heads + kvh) * kHD];
+                    for (int d = 0; d < kHD; ++d) mu[d] += kp[d];
+                }
+                for (int d = 0; d < kHD; ++d) mu[d] *= (1.0f / (float) kBlk);
+
+                float best_d2 = -1.0f;
+                int best_i = 0;
+                for (int i = 0; i < kBlk; ++i) {
+                    const float* kp = &K[((size_t) (c0 + i) * n_kv_heads + kvh) * kHD];
+                    float vals[kHD];
+                    for (int d = 0; d < kHD; ++d) {
+                        const float diff = kp[d] - mu[d];
+                        vals[d] = diff * diff;
+                    }
+                    sim_subwarp32_sum(vals, wave_size);
+                    float tot = 0.0f;
+                    for (int w = 0; w < 8; ++w) tot += vals[w * 32];
+                    if (tot > best_d2) { best_d2 = tot; best_i = i; }
+                }
+
+                float axis[kHD];
+                const float* kfar = &K[((size_t) (c0 + best_i) * n_kv_heads + kvh) * kHD];
+                for (int d = 0; d < kHD; ++d) axis[d] = kfar[d] - mu[d];
+
+                uint64_t mask = 0ULL;
+                for (int i = 0; i < kBlk; ++i) {
+                    const float* kp = &K[((size_t) (c0 + i) * n_kv_heads + kvh) * kHD];
+                    float vals[kHD];
+                    for (int d = 0; d < kHD; ++d) vals[d] = (kp[d] - mu[d]) * axis[d];
+                    sim_subwarp32_sum(vals, wave_size);
+                    float tot = 0.0f;
+                    for (int w = 0; w < 8; ++w) tot += vals[w * 32];
+                    if (tot >= 0.0f) mask |= (1ULL << i);
+                }
+
+                const int cnt1 = __builtin_popcountll(mask);
+                const int cnt0 = kBlk - cnt1;
+                float k0[kHD] = {}, k1[kHD] = {}, v0[kHD] = {}, v1[kHD] = {};
+                for (int i = 0; i < kBlk; ++i) {
+                    const float* kp = &K[((size_t) (c0 + i) * n_kv_heads + kvh) * kHD];
+                    const float* vp = &V[((size_t) (c0 + i) * n_kv_heads + kvh) * kHD];
+                    if ((mask >> i) & 1ULL) {
+                        for (int d = 0; d < kHD; ++d) { k1[d] += kp[d]; v1[d] += vp[d]; }
+                    } else {
+                        for (int d = 0; d < kHD; ++d) { k0[d] += kp[d]; v0[d] += vp[d]; }
+                    }
+                }
+                const size_t base = ((size_t) blk * n_kv_heads + kvh) * kM;
+                const float inv0 = cnt0 > 0 ? 1.0f / (float) cnt0 : 0.0f;
+                const float inv1 = cnt1 > 0 ? 1.0f / (float) cnt1 : 0.0f;
+                for (int d = 0; d < kHD; ++d) {
+                    ak[(base + 0) * kHD + d] = f32_to_f16(k0[d] * inv0);
+                    av[(base + 0) * kHD + d] = f32_to_f16(v0[d] * inv0);
+                    ak[(base + 1) * kHD + d] = f32_to_f16(k1[d] * inv1);
+                    av[(base + 1) * kHD + d] = f32_to_f16(v1[d] * inv1);
+                }
+                alw[base + 0] = cnt0 > 0 ? std::log((float) cnt0) : -1e20f;
+                alw[base + 1] = cnt1 > 0 ? std::log((float) cnt1) : -1e20f;
+            }
+        }
+    };
+
+    std::vector<uint16_t> ak32, av32, ak64, av64;
+    std::vector<float> alw32, alw64;
+    build_atoms(32, ak32, av32, alw32);
+    build_atoms(64, ak64, av64, alw64);
+    check(ak32 == ak64 && av32 == av64 && alw32 == alw64, "Q4 PHOTON Wave32 vs Wave64 atoms must be bit-identical");
+
+    // Step 2: Run split-K kernel simulation (raw chunks + 32 atom splits + unified LSE merge)
+    // and compare against independent FP64 single-pass reference
+    double max_abs = 0.0;
+    for (int qi = 0; qi < n_q; ++qi) {
+        const int width = widths[qi];
+        const int32_t* q_ids = &ids[(size_t) qi * cap];
+        std::vector<int> covered(n_blks, 0);
+        for (int i = 0; i < width; ++i) {
+            const int cell = q_ids[i];
+            if (cell >= 0 && (cell >> 6) < n_blks) covered[cell >> 6]++;
+        }
+        check(covered[0] == 64 && covered[1] == 32 && covered[2] == 16 && covered[3] == 0 && covered[11] == 64,
+              "Q4 PHOTON coverage count check");
+
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / G;
+            const float* qp = &Q[((size_t) qi * n_head + h) * kHD];
+
+            // --- Kernel path: raw chunks (64 cells/chunk) + 32 atom splits + LSE merge ---
+            const int n_chunks = (cap + 63) / 64;
+            std::vector<float> part_m(n_chunks, -FLT_MAX), part_l(n_chunks, 0.0f);
+            std::vector<std::vector<float>> part_acc(n_chunks, std::vector<float>(kHD, 0.0f));
+            for (int c = 0; c < n_chunks; ++c) {
+                for (int off = 0; off < 64; ++off) {
+                    const int idx = c * 64 + off;
+                    if (idx >= width) break;
+                    const int cell = q_ids[idx];
+                    const float* kp = &K[((size_t) cell * n_kv_heads + kvh) * kHD];
+                    const float* vp = &V[((size_t) cell * n_kv_heads + kvh) * kHD];
+                    float dot = 0.0f;
+                    for (int d = 0; d < kHD; ++d) dot = std::fma(qp[d], kp[d], dot);
+                    dot *= scale;
+                    const float m_new = std::fmax(part_m[c], dot);
+                    const float e_old = (part_m[c] == -FLT_MAX) ? 0.0f : std::exp(part_m[c] - m_new);
+                    const float e_new = std::exp(dot - m_new);
+                    part_l[c] = part_l[c] * e_old + e_new;
+                    for (int d = 0; d < kHD; ++d) part_acc[c][d] = std::fma(e_new, vp[d], part_acc[c][d] * e_old);
+                    part_m[c] = m_new;
+                }
+            }
+
+            std::vector<float> atom_m(kQ4Splits, -FLT_MAX), atom_l(kQ4Splits, 0.0f);
+            std::vector<std::vector<float>> atom_acc(kQ4Splits, std::vector<float>(kHD, 0.0f));
+            for (int s = 0; s < kQ4Splits; ++s) {
+                for (int blk = s; blk < n_blks; blk += kQ4Splits) {
+                    const int rem = kBlk - covered[blk];
+                    if (rem <= 0) continue;
+                    const float log_adj = log_alpha + (rem < kBlk ? std::log((float) rem / (float) kBlk) : 0.0f);
+                    const size_t base = ((size_t) blk * n_kv_heads + kvh) * kM;
+                    for (int a = 0; a < kM; ++a) {
+                        const float lw = alw32[base + a] + log_adj;
+                        if (lw <= -1e10f) continue;
+                        float dot = 0.0f;
+                        for (int d = 0; d < kHD; ++d) {
+                            dot = std::fma(qp[d], f16_to_f32(ak32[(base + a) * kHD + d]), dot);
+                        }
+                        dot = dot * scale + lw;
+                        const float m_new = std::fmax(atom_m[s], dot);
+                        const float e_old = (atom_m[s] == -FLT_MAX) ? 0.0f : std::exp(atom_m[s] - m_new);
+                        const float e_new = std::exp(dot - m_new);
+                        atom_l[s] = atom_l[s] * e_old + e_new;
+                        for (int d = 0; d < kHD; ++d) {
+                            atom_acc[s][d] = std::fma(e_new, f16_to_f32(av32[(base + a) * kHD + d]), atom_acc[s][d] * e_old);
+                        }
+                        atom_m[s] = m_new;
+                    }
+                }
+            }
+
+            // Merge
+            float M = -FLT_MAX;
+            for (int c = 0; c < n_chunks; ++c) M = std::fmax(M, part_m[c]);
+            for (int s = 0; s < kQ4Splits; ++s) M = std::fmax(M, atom_m[s]);
+            float L = 0.0f;
+            float out_k[kHD] = {};
+            for (int c = 0; c < n_chunks; ++c) {
+                if (part_m[c] == -FLT_MAX) continue;
+                const float w = std::exp(part_m[c] - M);
+                L = std::fma(part_l[c], w, L);
+                for (int d = 0; d < kHD; ++d) out_k[d] = std::fma(part_acc[c][d], w, out_k[d]);
+            }
+            for (int s = 0; s < kQ4Splits; ++s) {
+                if (atom_m[s] == -FLT_MAX) continue;
+                const float w = std::exp(atom_m[s] - M);
+                L = std::fma(atom_l[s], w, L);
+                for (int d = 0; d < kHD; ++d) out_k[d] = std::fma(atom_acc[s][d], w, out_k[d]);
+            }
+            for (int d = 0; d < kHD; ++d) out_k[d] = L > 0.0f ? out_k[d] / L : 0.0f;
+
+            // --- Independent FP64 single-pass reference ---
+            std::vector<double> logits;
+            std::vector<std::vector<double>> vals;
+            for (int i = 0; i < width; ++i) {
+                const int cell = q_ids[i];
+                const float* kp = &K[((size_t) cell * n_kv_heads + kvh) * kHD];
+                const float* vp = &V[((size_t) cell * n_kv_heads + kvh) * kHD];
+                double dot = 0.0;
+                for (int d = 0; d < kHD; ++d) dot += (double) qp[d] * (double) kp[d];
+                logits.push_back(dot * (double) scale);
+                std::vector<double> vr(kHD);
+                for (int d = 0; d < kHD; ++d) vr[d] = (double) vp[d];
+                vals.push_back(std::move(vr));
+            }
+            for (int blk = 0; blk < n_blks; ++blk) {
+                const int rem = kBlk - covered[blk];
+                if (rem <= 0) continue;
+                const double log_adj = std::log((double) alpha) + std::log((double) rem / (double) kBlk);
+                const size_t base = ((size_t) blk * n_kv_heads + kvh) * kM;
+                for (int a = 0; a < kM; ++a) {
+                    const double lw = (double) alw32[base + a] + log_adj;
+                    if (lw <= -1e10) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < kHD; ++d) dot += (double) qp[d] * (double) f16_to_f32(ak32[(base + a) * kHD + d]);
+                    logits.push_back(dot * (double) scale + lw);
+                    std::vector<double> vr(kHD);
+                    for (int d = 0; d < kHD; ++d) vr[d] = (double) f16_to_f32(av32[(base + a) * kHD + d]);
+                    vals.push_back(std::move(vr));
+                }
+            }
+            double mx = -1e300;
+            for (double x : logits) mx = std::max(mx, x);
+            double denom = 0.0;
+            std::vector<double> out_ref(kHD, 0.0);
+            for (size_t i = 0; i < logits.size(); ++i) {
+                const double w = std::exp(logits[i] - mx);
+                denom += w;
+                for (int d = 0; d < kHD; ++d) out_ref[d] += w * vals[i][d];
+            }
+            for (int d = 0; d < kHD; ++d) {
+                const double ref = denom > 0.0 ? out_ref[d] / denom : 0.0;
+                max_abs = std::max(max_abs, std::fabs((double) out_k[d] - ref));
+            }
+        }
+    }
+    std::printf("PASS q4_photon_parity (G=%d, Wave32/Wave64): max_abs=%.3e\n", G, max_abs);
+    check(max_abs < 1e-5, "Q4 PHOTON Split-K LSE merge must match FP64 reference within 1e-5");
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Q36 PHOTON Hierarchical KV parity (#8510):
+//         2-iter Modern Hopfield atoms, 256-bin histogram top-k, Split-K merge
+// ---------------------------------------------------------------------------
+void test_q36_photon_parity() {
+    Rng rng;
+    const int n_blks = 20;
+    const int npos = (n_blks - 1) * kBlk + 37;   // partial final block
+    const int last_valid = npos - (n_blks - 1) * kBlk;
+    const float scale = 1.0f / std::sqrt((float) kHD);
+
+    std::vector<float> K((size_t) npos * kHD), V((size_t) npos * kHD);
+    for (float& x : K) x = f16_to_f32(f32_to_f16(rng.uniform(-0.7f, 0.7f)));
+    for (float& x : V) x = f16_to_f32(f32_to_f16(rng.uniform(-0.7f, 0.7f)));
+    std::vector<float> Q(kHD), gate(kHD);
+    for (float& x : Q) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : gate) x = rng.uniform(-1.0f, 1.0f);
+
+    // Build m=2 Hopfield atoms for all full blocks [0 .. n_blks-2]
+    std::vector<uint16_t> ak((size_t) n_blks * 2 * kHD, 0);
+    std::vector<uint16_t> av((size_t) n_blks * 2 * kHD, 0);
+    std::vector<float> alw((size_t) n_blks * 2, 0.0f);
+    for (int blk = 0; blk < n_blks - 1; ++blk) {
+        const int p_base = blk * kBlk;
+        float s0[kHD] = {}, s1[kHD] = {};
+        for (int n = 0; n < 32; ++n)
+            for (int d = 0; d < kHD; ++d) s0[d] += K[(size_t) (p_base + n) * kHD + d] * (1.0f / 32.0f);
+        for (int n = 32; n < 64; ++n)
+            for (int d = 0; d < kHD; ++d) s1[d] += K[(size_t) (p_base + n) * kHD + d] * (1.0f / 32.0f);
+        float a0[64], a1[64];
+        for (int iter = 0; iter < 2; ++iter) {
+            for (int n = 0; n < 64; ++n) {
+                float d0 = 0.0f, d1 = 0.0f;
+                for (int d = 0; d < kHD; ++d) {
+                    const float kv = K[(size_t) (p_base + n) * kHD + d];
+                    d0 += kv * s0[d];
+                    d1 += kv * s1[d];
+                }
+                a0[n] = d0 * 0.0625f;
+                a1[n] = d1 * 0.0625f;
+            }
+            auto softmax64 = [](float* a) {
+                float mx = -FLT_MAX;
+                for (int i = 0; i < 64; ++i) mx = std::fmax(mx, a[i]);
+                float sum = 0.0f;
+                for (int i = 0; i < 64; ++i) { a[i] = std::exp(a[i] - mx); sum += a[i]; }
+                for (int i = 0; i < 64; ++i) a[i] /= sum;
+            };
+            softmax64(a0);
+            softmax64(a1);
+            float ns0[kHD] = {}, ns1[kHD] = {};
+            for (int n = 0; n < 64; ++n) {
+                for (int d = 0; d < kHD; ++d) {
+                    const float kv = K[(size_t) (p_base + n) * kHD + d];
+                    ns0[d] += a0[n] * kv;
+                    ns1[d] += a1[n] * kv;
+                }
+            }
+            std::memcpy(s0, ns0, sizeof(s0));
+            std::memcpy(s1, ns1, sizeof(s1));
+        }
+        float v0[kHD] = {}, v1[kHD] = {};
+        for (int n = 0; n < 64; ++n) {
+            for (int d = 0; d < kHD; ++d) {
+                const float vv = V[(size_t) (p_base + n) * kHD + d];
+                v0[d] += a0[n] * vv;
+                v1[d] += a1[n] * vv;
+            }
+        }
+        for (int d = 0; d < kHD; ++d) {
+            ak[((size_t) blk * 2 + 0) * kHD + d] = f32_to_f16(s0[d]);
+            ak[((size_t) blk * 2 + 1) * kHD + d] = f32_to_f16(s1[d]);
+            av[((size_t) blk * 2 + 0) * kHD + d] = f32_to_f16(v0[d]);
+            av[((size_t) blk * 2 + 1) * kHD + d] = f32_to_f16(v1[d]);
+        }
+        float m0 = 0.0f;
+        for (int n = 0; n < 64; ++n) {
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int d = 0; d < kHD; ++d) {
+                const float kv = K[(size_t) (p_base + n) * kHD + d];
+                d0 += kv * s0[d];
+                d1 += kv * s1[d];
+            }
+            m0 += 1.0f / (1.0f + std::exp((d1 - d0) * 0.0625f));
+        }
+        alw[(size_t) blk * 2 + 0] = std::log(std::fmax(m0, 1e-3f));
+        alw[(size_t) blk * 2 + 1] = std::log(std::fmax(64.0f - m0, 1e-3f));
+    }
+
+    // Check 1: Dense mode (open_ratio = 1.0) Split-K vs exact FP64 dense attention
+    {
+        const int total_tiles = n_blks;
+        const int tps = (total_tiles + kQ36Splits - 1) / kQ36Splits;
+        std::vector<float> pm(kQ36Splits, -INFINITY), pl(kQ36Splits, 0.0f);
+        std::vector<std::vector<float>> pacc(kQ36Splits, std::vector<float>(kHD, 0.0f));
+        for (int s = 0; s < kQ36Splits; ++s) {
+            const int ts = s * tps, te = std::min(ts + tps, total_tiles);
+            for (int blk = ts; blk < te; ++blk) {
+                const int n_tok = (blk == n_blks - 1) ? last_valid : kBlk;
+                for (int off = 0; off < n_tok; ++off) {
+                    const int p = blk * kBlk + off;
+                    float dot = 0.0f;
+                    for (int d = 0; d < kHD; ++d) dot += (Q[d] * scale) * K[(size_t) p * kHD + d];
+                    const float m_new = std::fmax(pm[s], dot);
+                    const float a = pl[s] > 0.0f ? std::exp(pm[s] - m_new) : 0.0f;
+                    const float ew = std::exp(dot - m_new);
+                    pl[s] = pl[s] * a + ew;
+                    for (int d = 0; d < kHD; ++d) pacc[s][d] = pacc[s][d] * a + ew * V[(size_t) p * kHD + d];
+                    pm[s] = m_new;
+                }
+            }
+        }
+        float M = -INFINITY;
+        for (int s = 0; s < kQ36Splits; ++s) if (pl[s] > 0.0f) M = std::fmax(M, pm[s]);
+        double max_abs = 0.0;
+        // FP64 reference
+        std::vector<double> sc(npos);
+        double mx = -1e300;
+        for (int p = 0; p < npos; ++p) {
+            double dot = 0.0;
+            for (int d = 0; d < kHD; ++d) dot += (double) Q[d] * (double) K[(size_t) p * kHD + d];
+            sc[p] = dot * (double) scale;
+            mx = std::max(mx, sc[p]);
+        }
+        double denom = 0.0;
+        std::vector<double> ref(kHD, 0.0);
+        for (int p = 0; p < npos; ++p) {
+            const double w = std::exp(sc[p] - mx);
+            denom += w;
+            for (int d = 0; d < kHD; ++d) ref[d] += w * (double) V[(size_t) p * kHD + d];
+        }
+        for (int d = 0; d < kHD; ++d) {
+            float num = 0.0f, den = 0.0f;
+            for (int s = 0; s < kQ36Splits; ++s) {
+                if (pl[s] > 0.0f) {
+                    const float w = std::exp(pm[s] - M);
+                    num += w * pacc[s][d];
+                    den += w * pl[s];
+                }
+            }
+            const float sg = 1.0f / (1.0f + std::exp(-gate[d]));
+            const float got = (den > 0.0f ? num / den : 0.0f) * sg;
+            const double exp_v = (ref[d] / denom) * (1.0 / (1.0 + std::exp(-(double) gate[d])));
+            max_abs = std::max(max_abs, std::fabs((double) got - exp_v));
+        }
+        std::printf("PASS q36_photon_dense_parity: max_abs=%.3e\n", max_abs);
+        check(max_abs < 1e-5, "Q36 PHOTON dense Split-K must match FP64 reference within 1e-5");
+    }
+
+    // Check 2: 256-bin histogram top-k selector
+    {
+        const int n_mid = n_blks - 3;
+        const int k_req = std::max(4, (int) (n_mid * 0.25f));
+        std::vector<float> scores(n_blks, -1e9f);
+        for (int b = 1; b <= n_mid; ++b) {
+            float best = -1e9f;
+            for (int m = 0; m < 2; ++m) {
+                float dot = 0.0f;
+                for (int d = 0; d < kHD; ++d) dot += (Q[d] * scale) * f16_to_f32(ak[((size_t) b * 2 + m) * kHD + d]);
+                best = std::fmax(best, dot + alw[(size_t) b * 2 + m]);
+            }
+            scores[b] = best;
+        }
+        float mn = 1e30f, mx = -1e30f;
+        for (int b = 1; b <= n_mid; ++b) { mn = std::fmin(mn, scores[b]); mx = std::fmax(mx, scores[b]); }
+        const float ispan = (mx - mn > 1e-6f) ? (255.0f / (mx - mn)) : 0.0f;
+        int hist[256] = {};
+        auto bin_of = [&](float v) {
+            int bin = (ispan > 0.0f) ? (int) ((v - mn) * ispan) : 255;
+            return std::max(0, std::min(255, bin));
+        };
+        for (int b = 1; b <= n_mid; ++b) hist[bin_of(scores[b])]++;
+        int acc = 0, cut = 0;
+        for (int i = 255; i >= 0; --i) { acc += hist[i]; if (acc >= k_req) { cut = i; break; } }
+        std::vector<int> opened;
+        std::vector<uint8_t> mask(n_blks, 0);
+        for (int b = 1; b <= n_mid; ++b) {
+            if (bin_of(scores[b]) > cut && (int) opened.size() < k_req) { opened.push_back(b); mask[b] = 1; }
+        }
+        for (int b = 1; b <= n_mid; ++b) {
+            if (bin_of(scores[b]) == cut && (int) opened.size() < k_req) { opened.push_back(b); mask[b] = 1; }
+        }
+        check((int) opened.size() == k_req, "Q36 PHOTON histogram top-k must select exactly k_req blocks");
+        for (int b : opened) check(bin_of(scores[b]) >= cut && mask[b] == 1, "Q36 PHOTON selected block bin >= cut");
+        std::printf("PASS q36_photon_hist_topk (n_mid=%d, k_req=%d, cut=%d)\n", n_mid, k_req, cut);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_q4_photon_parity(8);   // Qwen4 / q4_lite (H=16, HKV=2 -> G=8)
+    test_q4_photon_parity(12);  // Flash-Next (G=12)
+    test_q36_photon_parity();   // Qwen3.6 / strata-q36
+    std::printf("ALL PHOTON PARITY TESTS PASSED\n");
+    return 0;
+}
