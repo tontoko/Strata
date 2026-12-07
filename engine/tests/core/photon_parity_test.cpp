@@ -898,6 +898,79 @@ int main() {
     test_q36_photon_parity();   // Qwen3.6 / strata-q36
     test_q4_photon_opt_invariants();
     test_q4_photon_opt2_invariants();
+    // Round 3 invariant: reduce8 (G <= 8, saves 32 VGPRs at NC=4) is bit-for-bit identical to reduce12
+    {
+        Rng rng;
+        for (int trial = 0; trial < 32; ++trial) {
+            float part16[32][16] = {};
+            float part8[32][8] = {};
+            for (int l = 0; l < 32; ++l) {
+                for (int h = 0; h < 8; ++h) {
+                    const float v = rng.uniform(-3.0f, 3.0f);
+                    part16[l][h] = v;
+                    part8[l][h] = v;
+                }
+            }
+            // Reference reduce12 (shfl_x<M> reads the value computed by source lane l^M)
+            float r8_ref[32][8], r4_ref[32][4], r2_ref[32][2], out_ref[32];
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 16) != 0, shi = ((l ^ 16) & 16) != 0;
+                for (int i = 0; i < 8; ++i)
+                    r8_ref[l][i] = (hi ? part16[l][i + 8] : part16[l][i]) +
+                                   (shi ? part16[l ^ 16][i] : part16[l ^ 16][i + 8]);
+            }
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 8) != 0, shi = ((l ^ 8) & 8) != 0;
+                for (int i = 0; i < 4; ++i)
+                    r4_ref[l][i] = (hi ? r8_ref[l][i + 4] : r8_ref[l][i]) +
+                                   (shi ? r8_ref[l ^ 8][i] : r8_ref[l ^ 8][i + 4]);
+            }
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 4) != 0, shi = ((l ^ 4) & 4) != 0;
+                for (int i = 0; i < 2; ++i)
+                    r2_ref[l][i] = (hi ? r4_ref[l][i + 2] : r4_ref[l][i]) +
+                                   (shi ? r4_ref[l ^ 4][i] : r4_ref[l ^ 4][i + 2]);
+            }
+            float r1_ref[32];
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 2) != 0, shi = ((l ^ 2) & 2) != 0;
+                r1_ref[l] = (hi ? r2_ref[l][1] : r2_ref[l][0]) +
+                            (shi ? r2_ref[l ^ 2][0] : r2_ref[l ^ 2][1]);
+            }
+            for (int l = 0; l < 32; ++l) out_ref[l] = r1_ref[l] + r1_ref[l ^ 1];
+
+            // New reduce8
+            float r8_new[32][8], r4_new[32][4], r2_new[32][2], r1_new[32], out_new[32];
+            for (int l = 0; l < 32; ++l)
+                for (int i = 0; i < 8; ++i) r8_new[l][i] = part8[l][i] + part8[l ^ 16][i];
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 8) != 0, shi = ((l ^ 8) & 8) != 0;
+                for (int i = 0; i < 4; ++i)
+                    r4_new[l][i] = (hi ? r8_new[l][i + 4] : r8_new[l][i]) +
+                                   (shi ? r8_new[l ^ 8][i] : r8_new[l ^ 8][i + 4]);
+            }
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 4) != 0, shi = ((l ^ 4) & 4) != 0;
+                for (int i = 0; i < 2; ++i)
+                    r2_new[l][i] = (hi ? r4_new[l][i + 2] : r4_new[l][i]) +
+                                   (shi ? r4_new[l ^ 4][i] : r4_new[l ^ 4][i + 2]);
+            }
+            for (int l = 0; l < 32; ++l) {
+                const bool hi = (l & 2) != 0, shi = ((l ^ 2) & 2) != 0;
+                r1_new[l] = (hi ? r2_new[l][1] : r2_new[l][0]) +
+                            (shi ? r2_new[l ^ 2][0] : r2_new[l ^ 2][1]);
+            }
+            for (int l = 0; l < 32; ++l) out_new[l] = r1_new[l] + r1_new[l ^ 1];
+
+            for (int l = 0; l < 16; ++l) {
+                if ((l & 1) == 0) {
+                    check(std::memcmp(&out_ref[l], &out_new[l], sizeof(float)) == 0,
+                          "reduce8 must be bit-for-bit identical to reduce12 for G<=8");
+                }
+            }
+        }
+        std::printf("PASS q4_photon_opt3_invariants (reduce8 bit-exact vs reduce12 for G=8)\n");
+    }
     std::printf("ALL PHOTON PARITY TESTS PASSED\n");
     return 0;
 }

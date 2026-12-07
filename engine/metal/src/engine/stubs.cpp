@@ -375,6 +375,7 @@ namespace strata::prefill { void to_f16(const float * p0, uint16_t * p1, int64_t
 namespace strata::kernels {
 void q4_photon_configure(bool, float, int) {}
 void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t, int64_t) {}
+void q4_photon_register_pool_host(const int32_t*, int, int, const KvHostPools&, int64_t, int64_t) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }

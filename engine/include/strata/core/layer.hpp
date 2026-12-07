@@ -297,6 +297,10 @@ void qsa_set_kv_resident(int64_t cells);
 /// (mode-0 identity mapping, main QSA layers only), freeing raw KV VRAM while keeping Hopfield atoms in VRAM.
 void qsa_set_photon_offload(bool enabled);
 bool qsa_photon_offload();
+/// Hybrid Hot-KV VRAM window cells per QSA layer under --photon-offload (0 = pure host-mapped).
+/// Auto: 4096 cells on discrete GPUs (!prop.integrated) to avoid PCIe/OCuLink stalls, 0 on UMA iGPUs.
+/// Overridden by STRATA_PHOTON_OFFLOAD_VRAM_CELLS=N.
+int64_t qsa_photon_offload_vram_cells();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

@@ -622,6 +622,41 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 #endif
 }
 
+bool photon_offload_device_is_integrated() {
+#if defined(STRATA_GPU_METAL)
+    return true;
+#else
+    static int cached[64] = {};   // 0 = unknown, 1 = discrete (dGPU), 2 = integrated (UMA)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cached[dev] == 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cached[dev] = prop.integrated != 0 ? 2 : 1;
+    }
+    return cached[dev] == 2;
+#endif
+}
+
+#if !defined(_WIN32)
+uint8_t* photon_offload_uma_register(uint64_t bytes) {
+    void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (cudaHostRegister(m, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        munmap(m, (size_t) bytes);
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(m);
+}
+#endif
+
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
@@ -741,16 +776,20 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    if (ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
-    if (ring_cells > 0 ? ring_off : main_off) return p;
     if (ring_cells > 0) {
+        if (g_kv_resident <= 0 || ring_off) return p;
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
     } else {
-        const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
+        const int64_t res = g_kv_resident > 0
+            ? g_kv_resident
+            : (g_kv_photon_offload ? qsa_photon_offload_vram_cells() : 0);
+        if (res <= 0 || main_off) return p;
+        const int64_t r = (std::max(res, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
     }
     return p;
@@ -773,6 +812,21 @@ void qsa_set_photon_offload(bool enabled) {
     if (enabled) std::fprintf(stderr, "strata: PHOTON host-pinned KV offload active for QSA layers\n");
 }
 bool qsa_photon_offload() { return g_kv_photon_offload; }
+int64_t qsa_photon_offload_vram_cells() {
+    static const int64_t env_cells = [] {
+        const char* e = std::getenv("STRATA_PHOTON_OFFLOAD_VRAM_CELLS");
+        if (e == nullptr || *e == '\0') return (int64_t) -1;
+        const long long v = std::atoll(e);
+        return v <= 0 ? (int64_t) 0 : (int64_t) v;
+    }();
+    if (env_cells >= 0) return env_cells;
+    // Discrete GPU (!prop.integrated, e.g. RX 9070 over PCIe/OCuLink): keep a 4096-cell (~33.4 MiB across
+    // 10 k8v4 QSA layers) Hot-KV VRAM cache (kv_mode=1) so Sink/Recent/hot Top-K hits run at full VRAM/MALL
+    // bandwidth (1,267 GB/s) and Prefill stages 1 layer asynchronously into VRAM.
+    // Integrated UMA (prop.integrated != 0, e.g. Strix Halo): return 0 to read directly from mmap+hipHostRegister
+    // (907.6 GB/s with 32 MB MALL hit, 3.25x faster than hipMalloc 278.7 GB/s) with zero copy overhead.
+    return photon_offload_device_is_integrated() ? (int64_t) 0 : qsa_kv_resident_min();
+}
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
 // skip off, 2 requests at 128K, 20K- and 8K-token prompts; setup still writes 32768, fit_start walks 20480 / 8192 / 4096 only on a card that is short).  STRATA_KV_RESIDENT_MIN=N overrides (the
@@ -841,27 +895,46 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = kv_pool_bytes(s, p.slots, st.kv_hybrid, st.kv_int8) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-#if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && defined(hipHostMallocNonCoherent)
-        // GPU-only KV pool: allocate coarse-grained (NonCoherent) pinned host memory so RDNA3.5/RDNA4
-        // L2 and Infinity Cache (MALL: 64 MB on RX 9070, 32 MB on Strix Halo) cache repeated KV reads
-        // across Prefill (nb=32) and DFlash2 verify (n_q=8). STRATA_PHOTON_OFFLOAD_COHERENT=1 disables.
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        // Device-aware host-pinned KV allocation measured on RDNA4 dGPU (RX 9070) & RDNA3.5 UMA (Strix Halo):
+        // - UMA (prop.integrated != 0): mmap + hipHostRegister hits 907.6 GB/s (32 MB MALL hit, 3.0x faster than
+        //   Coherent 301.2 GB/s); falls back to hipHostMallocNonCoherent (723.8 GB/s) then Coherent kv_host_alloc.
+        // - dGPU (!prop.integrated): NEVER use NonCoherent (causes 10x stall at ~1 GiB on gfx1201); always use
+        //   Coherent kv_host_alloc (and default to Hybrid Hot-KV VRAM window via qsa_photon_offload_vram_cells()).
+        // STRATA_PHOTON_OFFLOAD_COHERENT=1 forces Coherent kv_host_alloc on UMA as well (A/B).
         static const bool force_coherent = [] {
             const char* e = std::getenv("STRATA_PHOTON_OFFLOAD_COHERENT");
             return e != nullptr && e[0] == '1';
         }();
-        static bool logged_nc = false;
-        if (!force_coherent) {
-            void* hp = nullptr;
-            if (hipHostMalloc(&hp, (size_t) bytes,
-                              hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent) == hipSuccess) {
-                h = static_cast<uint8_t*>(hp);
-                if (!logged_nc) {
-                    logged_nc = true;
-                    std::fprintf(stderr, "strata: --photon-offload: using GPU-cacheable hipHostMallocNonCoherent (L2/MALL cached)\n");
-                }
-            } else {
-                (void) hipGetLastError();
+        const bool is_uma = photon_offload_device_is_integrated();
+        static bool logged_alloc = false;
+        if (is_uma && !force_coherent) {
+#if !defined(_WIN32)
+            h = photon_offload_uma_register(bytes);
+            if (h != nullptr && !logged_alloc) {
+                logged_alloc = true;
+                std::fprintf(stderr, "strata: --photon-offload (UMA): using mmap + hipHostRegister (L2/MALL cached)\n");
             }
+#endif
+#if defined(hipHostMallocNonCoherent)
+            if (h == nullptr) {
+                void* hp = nullptr;
+                if (hipHostMalloc(&hp, (size_t) bytes,
+                                  hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent) == hipSuccess) {
+                    h = static_cast<uint8_t*>(hp);
+                    if (!logged_alloc) {
+                        logged_alloc = true;
+                        std::fprintf(stderr, "strata: --photon-offload (UMA): using hipHostMallocNonCoherent (L2/MALL cached)\n");
+                    }
+                } else {
+                    (void) hipGetLastError();
+                }
+            }
+#endif
+        } else if (!logged_alloc) {
+            logged_alloc = true;
+            std::fprintf(stderr, "strata: --photon-offload (%s): using coherent pinned host memory\n",
+                         is_uma ? "UMA, forced coherent" : "dGPU");
         }
 #endif
         if ((h == nullptr && (h = kv_host_alloc(bytes)) == nullptr) ||
@@ -1053,9 +1126,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     cudaDeviceSynchronize();
     if (ring_cells == 0) {
-        strata::kernels::q4_photon_register_pool(
+        strata::kernels::q4_photon_register_pool_host(
             st.page_table, (int) s.n_head_kv, (int) s.head_dim,
-            st.host.k_pool, st.host.v_pool, s.page_size, st.max_cells);
+            st.host, s.page_size, st.max_cells);
     }
     return c.used;
 }

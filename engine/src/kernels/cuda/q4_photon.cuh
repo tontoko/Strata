@@ -129,9 +129,8 @@ struct Q4PhotonBank {
     int max_blks = Q4P_MAX_BLKS;
     int n_kv_heads = 0;
     int head_dim = 0;
-    // Optional host-mapped KV pointers for --kv-resident streaming mode
-    const uint16_t* host_k_f16 = nullptr;
-    const uint16_t* host_v_f16 = nullptr;
+    // Optional host-mapped KV pointers for --kv-resident / Hybrid Hot-KV VRAM Window (all 4 KV formats)
+    KvHostPools host{};
     int64_t host_page_size = 4;
 };
 
@@ -141,8 +140,7 @@ struct Q4PhotonSlotBanks {
     __half* av[kQsaAttnMaxSlots];
     float* alw[kQsaAttnMaxSlots];
     int32_t* d_built[kQsaAttnMaxSlots];
-    const uint16_t* host_k_f16[kQsaAttnMaxSlots];
-    const uint16_t* host_v_f16[kQsaAttnMaxSlots];
+    KvHostPools host[kQsaAttnMaxSlots];
     int max_blks[kQsaAttnMaxSlots];
 };
 static_assert(sizeof(Q4PhotonSlotBanks) <= 1024, "Q4PhotonSlotBanks fits comfortably in kernel params");
@@ -283,12 +281,11 @@ struct Q4PhotonRegistry {
         }
     }
 
-    void set_host_f16(const int32_t* key, const uint16_t* hk, const uint16_t* hv, int64_t ps) {
+    void set_host(const int32_t* key, const KvHostPools& h, int64_t ps) {
         std::lock_guard<std::mutex> lk(mu);
         auto it = banks.find(key);
         if (it != banks.end()) {
-            it->second->host_k_f16 = hk;
-            it->second->host_v_f16 = hv;
+            it->second->host = h;
             it->second->host_page_size = ps;
         }
     }
@@ -311,16 +308,53 @@ inline void q4_photon_invalidate_page_table(const int32_t* page_table, void* str
 // Under --photon-offload, p.page_table is identity (ppage >= 0) and p.k_pool/v_pool/k_q/v_q/k_q4/v_q4
 // are device-mapped pinned host pointers, so all 4 KV_MODE formats read directly over PCIe/GTT/UMA.
 template <int KV_MODE>
-__device__ __forceinline__ bool q4p_load1_ppage(const QsaAttnPools& p, const uint16_t* host_k_f16,
-                                                const uint16_t* host_v_f16, bool value, int lpage, int off,
+__device__ __forceinline__ bool q4p_load1_ppage(const QsaAttnPools& p, const KvHostPools& host,
+                                                bool value, int lpage, int off,
                                                 int ppage, int kvh, int n_kv_heads, int page_size, int d,
                                                 float& out) {
     if (ppage < 0) {
+        const long long hrow = ((long long) lpage * n_kv_heads + kvh) * page_size + off;
         if constexpr (KV_MODE == 0) {
-            const uint16_t* hp = value ? host_v_f16 : host_k_f16;
+            const uint16_t* hp = value ? host.v_pool : host.k_pool;
             if (hp) {
-                const long long hrow = ((long long) lpage * n_kv_heads + kvh) * page_size + off;
                 out = __half2float(__ushort_as_half(__ldg(hp + hrow * HD + d)));
+                return true;
+            }
+        } else if constexpr (KV_MODE == 1) {
+            const int8_t* codes = value ? host.v_q : host.k_q;
+            const uint16_t* scales = value ? host.v_scale : host.k_scale;
+            if (codes && scales) {
+                const float sc = __half2float(__ushort_as_half(__ldg(scales + hrow * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
+                out = (float) __ldg(codes + hrow * HD + d) * sc;
+                return true;
+            }
+        } else if constexpr (KV_MODE == 3) {
+            if (!value) {
+                if (host.k_q && host.k_scale) {
+                    const float sc = __half2float(__ushort_as_half(__ldg(host.k_scale + hrow * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
+                    out = (float) __ldg(host.k_q + hrow * HD + d) * sc;
+                    return true;
+                }
+            } else {
+                if (host.v_q4) {
+                    constexpr int bph = (HD / QK4_0) * sizeof(block_q4_0);
+                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(host.v_q4 + hrow * bph) + (d / QK4_0);
+                    const int rem = d % QK4_0;
+                    const uint8_t byte = __ldg(blk->qs + (rem < 16 ? rem : (rem - 16)));
+                    const int nib = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+                    out = (float) nib * __half2float(__ushort_as_half(__ldg(&blk->d)));
+                    return true;
+                }
+            }
+        } else {
+            const uint8_t* ptr = value ? host.v_q4 : host.k_q4;
+            if (ptr) {
+                constexpr int bph = (HD / QK4_0) * sizeof(block_q4_0);
+                const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(ptr + hrow * bph) + (d / QK4_0);
+                const int rem = d % QK4_0;
+                const uint8_t byte = __ldg(blk->qs + (rem < 16 ? rem : (rem - 16)));
+                const int nib = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
+                out = (float) nib * __half2float(__ushort_as_half(__ldg(&blk->d)));
                 return true;
             }
         }
@@ -364,7 +398,7 @@ __device__ __forceinline__ bool q4p_load1_ppage(const QsaAttnPools& p, const uin
 // Block: 256 (1 thread per head_dim, 8 logical 32-lane sub-warps).
 template <int KV_MODE>
 __device__ __forceinline__ void q4_photon_sync_atoms_body(
-        const QsaAttnPools& p, const uint16_t* __restrict__ host_k_f16, const uint16_t* __restrict__ host_v_f16,
+        const QsaAttnPools& p, const KvHostPools& host,
         int n_kv, int n_kv_heads, int page_size, int max_blks,
         const int32_t* __restrict__ d_built, __half* __restrict__ ak, __half* __restrict__ av,
         float* __restrict__ alw) {
@@ -390,10 +424,11 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
     __shared__ int s_far_idx;
     __shared__ int s_cnt1;
 
+    const bool ps4 = (page_size == 4);
     for (int blk = start + blockIdx.x; blk < target; blk += gridDim.x) {
         const int c0 = blk * Q4P_BLK;
-        const int p0 = c0 / page_size;
-        const int p1 = (c0 + Q4P_BLK - 1) / page_size;
+        const int p0 = ps4 ? (c0 >> 2) : (c0 / page_size);
+        const int p1 = ps4 ? ((c0 + Q4P_BLK - 1) >> 2) : ((c0 + Q4P_BLK - 1) / page_size);
         const int n_blk_pages = p1 - p0 + 1;
         if (d < n_blk_pages) {
             s_ppage[d] = __ldg(p.page_table + p0 + d);
@@ -407,19 +442,19 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
 #pragma unroll
         for (int p2 = 0; p2 < Q4P_BLK / 2; ++p2) {
             const int c_a = c0 + 2 * p2;
-            const int lp_a = c_a / page_size;
-            const int off_a = c_a - lp_a * page_size;
+            const int lp_a = ps4 ? (c_a >> 2) : (c_a / page_size);
+            const int off_a = ps4 ? (c_a & 3) : (c_a - lp_a * page_size);
             float kv0 = 0.0f;
-            if (q4p_load1_ppage<KV_MODE>(p, host_k_f16, host_v_f16, false, lp_a, off_a,
+            if (q4p_load1_ppage<KV_MODE>(p, host, false, lp_a, off_a,
                                          s_ppage[lp_a - p0], kvh, n_kv_heads, page_size, d, kv0)) {
                 mu += kv0;
                 ++valid_cnt;
             }
             const int c_b = c_a + 1;
-            const int lp_b = c_b / page_size;
-            const int off_b = c_b - lp_b * page_size;
+            const int lp_b = ps4 ? (c_b >> 2) : (c_b / page_size);
+            const int off_b = ps4 ? (c_b & 3) : (c_b - lp_b * page_size);
             float kv1 = 0.0f;
-            if (q4p_load1_ppage<KV_MODE>(p, host_k_f16, host_v_f16, false, lp_b, off_b,
+            if (q4p_load1_ppage<KV_MODE>(p, host, false, lp_b, off_b,
                                          s_ppage[lp_b - p0], kvh, n_kv_heads, page_size, d, kv1)) {
                 mu += kv1;
                 ++valid_cnt;
@@ -465,10 +500,10 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
 
         // Reload only the 1 furthest token (L1/L2 hit) to avoid dynamic indexing into ks_h2[32]
         const int far_c = c0 + s_far_idx;
-        const int far_lp = far_c / page_size;
-        const int far_off = far_c - far_lp * page_size;
+        const int far_lp = ps4 ? (far_c >> 2) : (far_c / page_size);
+        const int far_off = ps4 ? (far_c & 3) : (far_c - far_lp * page_size);
         float k_far = 0.0f;
-        q4p_load1_ppage<KV_MODE>(p, host_k_f16, host_v_f16, false, far_lp, far_off,
+        q4p_load1_ppage<KV_MODE>(p, host, false, far_lp, far_off,
                                  s_ppage[far_lp - p0], kvh, n_kv_heads, page_size, d, k_far);
         const float axis = k_far - mu;
 
@@ -509,19 +544,19 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
         for (int p2 = 0; p2 < Q4P_BLK / 2; ++p2) {
             const float2 kf = __half22float2(ks_h2[p2]);
             const int c_a = c0 + 2 * p2;
-            const int lp_a = c_a / page_size;
-            const int off_a = c_a - lp_a * page_size;
+            const int lp_a = ps4 ? (c_a >> 2) : (c_a / page_size);
+            const int off_a = ps4 ? (c_a & 3) : (c_a - lp_a * page_size);
             float vv0 = 0.0f;
-            q4p_load1_ppage<KV_MODE>(p, host_k_f16, host_v_f16, true, lp_a, off_a,
+            q4p_load1_ppage<KV_MODE>(p, host, true, lp_a, off_a,
                                      s_ppage[lp_a - p0], kvh, n_kv_heads, page_size, d, vv0);
             if (s_assign[2 * p2]) { k1 += kf.x; v1 += vv0; }
             else { k0 += kf.x; v0 += vv0; }
 
             const int c_b = c_a + 1;
-            const int lp_b = c_b / page_size;
-            const int off_b = c_b - lp_b * page_size;
+            const int lp_b = ps4 ? (c_b >> 2) : (c_b / page_size);
+            const int off_b = ps4 ? (c_b & 3) : (c_b - lp_b * page_size);
             float vv1 = 0.0f;
-            q4p_load1_ppage<KV_MODE>(p, host_k_f16, host_v_f16, true, lp_b, off_b,
+            q4p_load1_ppage<KV_MODE>(p, host, true, lp_b, off_b,
                                      s_ppage[lp_b - p0], kvh, n_kv_heads, page_size, d, vv1);
             if (s_assign[2 * p2 + 1]) { k1 += kf.y; v1 += vv1; }
             else { k0 += kf.y; v0 += vv1; }
@@ -544,12 +579,12 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
 // Single-pool sync kernel: Grid (Q4P_SYNC_GRID_X, n_kv_heads), Block 256.
 template <int KV_MODE>
 __global__ void __launch_bounds__(HD) q4_photon_sync_atoms_kernel(
-        QsaAttnPools p, const uint16_t* __restrict__ host_k_f16, const uint16_t* __restrict__ host_v_f16,
+        QsaAttnPools p, KvHostPools host,
         const int32_t* __restrict__ steps, int n_q, int n_kv_heads, int page_size, int max_blks,
         const int32_t* __restrict__ d_built, __half* __restrict__ ak, __half* __restrict__ av,
         float* __restrict__ alw) {
     const int n_kv = __ldg(steps + (size_t) (n_q - 1) * kStepCount + kStepNKv);
-    q4_photon_sync_atoms_body<KV_MODE>(p, host_k_f16, host_v_f16, n_kv, n_kv_heads, page_size, max_blks,
+    q4_photon_sync_atoms_body<KV_MODE>(p, host, n_kv, n_kv_heads, page_size, max_blks,
                                        d_built, ak, av, alw);
 }
 
@@ -560,7 +595,7 @@ __global__ void __launch_bounds__(HD) q4_photon_sync_atoms_slots_kernel(
         int n_kv_heads, int page_size) {
     const int qi = blockIdx.z;
     const int n_kv = __ldg(steps + (size_t) qi * kStepCount + kStepNKv);
-    q4_photon_sync_atoms_body<KV_MODE>(ps.p[qi], sb.host_k_f16[qi], sb.host_v_f16[qi], n_kv,
+    q4_photon_sync_atoms_body<KV_MODE>(ps.p[qi], sb.host[qi], n_kv,
                                        n_kv_heads, page_size, sb.max_blks[qi],
                                        sb.d_built[qi], sb.ak[qi], sb.av[qi], sb.alw[qi]);
 }
@@ -1169,19 +1204,19 @@ inline bool q4_photon_maybe_run_residual(
     const dim3 sync_grid(Q4P_SYNC_GRID_X, (unsigned) s.n_head_kv);
     if (kv_mode == 0) {
         q4_photon_sync_atoms_kernel<0><<<sync_grid, HD, 0, st>>>(
-            pools, bank->host_k_f16, bank->host_v_f16, steps, (int) n_q, (int) s.n_head_kv,
+            pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else if (kv_mode == 1) {
         q4_photon_sync_atoms_kernel<1><<<sync_grid, HD, 0, st>>>(
-            pools, nullptr, nullptr, steps, (int) n_q, (int) s.n_head_kv,
+            pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else if (kv_mode == 3) {
         q4_photon_sync_atoms_kernel<3><<<sync_grid, HD, 0, st>>>(
-            pools, nullptr, nullptr, steps, (int) n_q, (int) s.n_head_kv,
+            pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else {
         q4_photon_sync_atoms_kernel<2><<<sync_grid, HD, 0, st>>>(
-            pools, nullptr, nullptr, steps, (int) n_q, (int) s.n_head_kv,
+            pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     }
 
@@ -1254,8 +1289,7 @@ inline bool q4_photon_prepare_slots(const QsaAttnSlotPools& pools, int64_t n_q, 
         sb.av[z] = b->av;
         sb.alw[z] = b->alw;
         sb.d_built[z] = b->d_built;
-        sb.host_k_f16[z] = b->host_k_f16;
-        sb.host_v_f16[z] = b->host_v_f16;
+        sb.host[z] = b->host;
         sb.max_blks[z] = b->max_blks;
         smax.max_blks[z] = b->max_blks;
     }

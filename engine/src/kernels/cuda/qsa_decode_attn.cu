@@ -205,11 +205,13 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
+            const int cell = __ldg(ids + c0 + t);
+            const int lpage = (page_size == 4) ? (cell >> 2) : (cell / page_size);
+            const int off = (page_size == 4) ? (cell & 3) : (cell - lpage * page_size);
+            const long long page = (long long) __ldg(p.page_table + lpage);
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + off;
         }
         srow[t] = r;
     }
@@ -556,6 +558,29 @@ template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part
     const float r1 = (hi2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(hi2 ? r2[0] : r2[1]);
     return r1 + shfl_x<DPP, 1>(r1);
 }
+// Specialization of reduce12 for G <= 8 (e.g. Qwen4 G=8): part[8..15] are identically zero and
+// head_of_lane(lane) >= 8 for lane >= 16 is discarded, so r8[i] = part[i] + shfl_x<16>(part[i])
+// gives bit-identical sums on lanes 0..15 while halving pp[NC][16] -> pp[NC][8] (saving 32 VGPRs at NC=4).
+template <bool DPP> __device__ __forceinline__ float reduce8(const float (&part)[8], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r8[i] = part[i] + shfl_x<DPP, 16>(part[i]);
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + shfl_x<DPP, 8>(hi ? r8[i] : r8[i + 4]);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + shfl_x<DPP, 4>(hi ? r4[i] : r4[i + 2]);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = (hi2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(hi2 ? r2[0] : r2[1]);
+    return r1 + shfl_x<DPP, 1>(r1);
+}
 __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
@@ -617,11 +642,13 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const int cell = ids[c0 + t];
-            const long long page = (long long) p.page_table[cell / page_size];
+            const int cell = __ldg(ids + c0 + t);
+            const int lpage = (page_size == 4) ? (cell >> 2) : (cell / page_size);
+            const int off = (page_size == 4) ? (cell & 3) : (cell - lpage * page_size);
+            const long long page = (long long) __ldg(p.page_table + lpage);
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + off;
         }
         srow[t] = r;
     }
@@ -644,7 +671,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
-            float pp[NC][16];
+            constexpr int RP = (G <= 8) ? 8 : 16;
+            float pp[NC][RP];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -657,8 +685,10 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
 #pragma unroll
-                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
-                const float sj = reduce12<DPP_>(pp[j], lane);
+                for (int h = G; h < RP; ++h) pp[j][h] = 0.0f;
+                float sj;
+                if constexpr (G <= 8) sj = reduce8<DPP_>(pp[j], lane);
+                else sj = reduce12<DPP_>(pp[j], lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
         } else {
@@ -670,7 +700,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 }
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
-                float part[16];
+                constexpr int RP = (G <= 8) ? 8 : 16;
+                float part[RP];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -679,8 +710,10 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float s = reduce12<DPP_>(part, lane);
+                for (int h = G; h < RP; ++h) part[h] = 0.0f;
+                float s;
+                if constexpr (G <= 8) s = reduce8<DPP_>(part, lane);
+                else s = reduce12<DPP_>(part, lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
             }
         }
@@ -1162,17 +1195,24 @@ void q4_photon_configure(bool residual, float alpha, int topk) {
     }
 }
 
-void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head_dim,
-                             const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size,
-                             int64_t max_cells) {
+void q4_photon_register_pool_host(const int32_t* page_table, int n_kv_heads, int head_dim,
+                                  const KvHostPools& host, int64_t page_size,
+                                  int64_t max_cells) {
     const auto& cfg = q4_photon_cfg();
     if (!cfg.residual && !cfg.pure) return;
     if (!page_table) return;
     auto* b = q4_photon_reg().get_or_create(page_table, n_kv_heads, head_dim, G, max_cells);
     if (!b) return;
-    b->host_k_f16 = host_k_f16;
-    b->host_v_f16 = host_v_f16;
+    b->host = host;
     b->host_page_size = page_size;
+}
+void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head_dim,
+                             const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size,
+                             int64_t max_cells) {
+    KvHostPools h{};
+    h.k_pool = const_cast<uint16_t*>(host_k_f16);
+    h.v_pool = const_cast<uint16_t*>(host_v_f16);
+    q4_photon_register_pool_host(page_table, n_kv_heads, head_dim, h, page_size, max_cells);
 }
 void q4_photon_invalidate_pool(const int32_t* page_table, void* stream) {
     q4_photon_invalidate_page_table(page_table, stream);
@@ -1186,6 +1226,7 @@ void q4_photon_configure(bool residual, float, int topk) {
     }
 }
 void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t, int64_t) {}
+void q4_photon_register_pool_host(const int32_t*, int, int, const KvHostPools&, int64_t, int64_t) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }

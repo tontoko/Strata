@@ -7316,7 +7316,9 @@ int main(int argc, char** argv) {
             const strata::kernels::QsaShapes s = strata::core::qsa_shapes(g);
             const int64_t pages = (o.max_context + s.page_size - 1) / s.page_size;
             int mode = 0;
-            const int64_t kv_res = strata::core::qsa_kv_resident();
+            const int64_t kv_res = strata::core::qsa_kv_resident() > 0
+                ? strata::core::qsa_kv_resident()
+                : (strata::core::qsa_photon_offload() ? strata::core::qsa_photon_offload_vram_cells() : 0);
             if (kv_res > 0) {
                 const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;

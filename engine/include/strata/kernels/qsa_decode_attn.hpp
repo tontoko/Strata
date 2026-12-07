@@ -14,6 +14,7 @@
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
 
@@ -48,6 +49,9 @@ void q4_photon_configure(bool residual, float alpha, int topk);
 void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head_dim,
                              const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size,
                              int64_t max_cells = 0);
+void q4_photon_register_pool_host(const int32_t* page_table, int n_kv_heads, int head_dim,
+                                  const KvHostPools& host, int64_t page_size,
+                                  int64_t max_cells = 0);
 void q4_photon_invalidate_pool(const int32_t* page_table, void* stream);
 int q4_photon_topk_override();
 bool q4_photon_active();

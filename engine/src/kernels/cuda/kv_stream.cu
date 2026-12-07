@@ -98,9 +98,14 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
+        const bool ps4 = (page_size == 4);
         for (int i = threadIdx.x; i < width; i += RT) {
-            const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            const int c = qi[i];
+            const int b = ps4 ? (c >> 2) : (c / page_size);
+            if (i > 0) {
+                const int cp = qi[i - 1];
+                if ((ps4 ? (cp >> 2) : (cp / page_size)) == b) continue;   // ids are ascending: one lookup per block
+            }
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
@@ -221,6 +226,7 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
+    if (need <= 0) return;
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         for (int a = 0; a < r.n; ++a) {

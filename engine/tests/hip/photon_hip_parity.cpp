@@ -2,6 +2,8 @@
 // Zero-Drop QSA residual (#8511) and host-pinned KV offload (#8510) on AMD HIP
 // (gfx1151 Strix Halo, gfx1201 RX 9070, Wave32/Wave64).
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
@@ -401,6 +403,119 @@ int main() {
     if (!run_case(false, 8)) return 1;
     if (!run_case(true, 8)) return 1;
     if (!run_slots_case(3)) return 1;
-    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload + QT=1/2/4 + slots)\n");
+    // Hybrid K8V4 (KV_MODE=3) with evicted pages (ppage=-1) backed by KvHostPools:
+    // verifies that q4_photon_sync_atoms_kernel reads evicted pages from host memory identically
+    // to fully-resident VRAM pools (the exact RX 9070 Hybrid Hot-KV VRAM Window path).
+    {
+        using namespace strata::kernels;
+        const auto& g = strata::core::kCompiledGeometry;
+        QsaShapes s{};
+        s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim;
+        s.page_size = 4; s.idx_block = 4; s.idx_top_k = 2048;
+        const int n_kv_heads = (int) s.n_head_kv, n_head = (int) s.n_head;
+        const int n_blks = 6, n_kv = n_blks * kBlk + 8;
+        const int n_pages = (n_kv + (int) s.page_size - 1) / (int) s.page_size;
+        const int cap = 256, n_q = 4;
+        const size_t kv_rows = (size_t) n_pages * n_kv_heads * s.page_size;
+        const size_t kq_bytes = kv_rows * kHD;
+        const size_t ks_bytes = kv_rows * (kHD / KV_Q8_GROUP) * sizeof(uint16_t);
+        const size_t v4_row = kv_q4_bytes_per_head(kHD);
+        const size_t v4_bytes = kv_rows * v4_row;
+
+        Rng rng;
+        std::vector<int8_t> h_kq(kq_bytes);
+        std::vector<uint16_t> h_ks(kv_rows * (kHD / KV_Q8_GROUP));
+        std::vector<uint8_t> h_v4(v4_bytes);
+        for (size_t i = 0; i < h_kq.size(); ++i) h_kq[i] = (int8_t) ((int) (rng.next() % 201) - 100);
+        for (size_t i = 0; i < h_ks.size(); ++i) h_ks[i] = f32_to_f16(rng.uniform(0.002f, 0.01f));
+        for (size_t r = 0; r < kv_rows; ++r) {
+            auto* blks = reinterpret_cast<block_q4_0*>(h_v4.data() + r * v4_row);
+            for (int b = 0; b < kHD / QK4_0; ++b) {
+                blks[b].d = f32_to_f16(rng.uniform(0.02f, 0.08f));
+                for (int j = 0; j < 16; ++j) blks[b].qs[j] = (uint8_t) (rng.next() & 0xffu);
+            }
+        }
+        std::vector<float> h_q((size_t) n_q * n_head * kHD);
+        for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+        std::vector<int32_t> h_ids((size_t) n_q * cap, -1), h_steps((size_t) n_q * kStepCount, 0);
+        for (int qi = 0; qi < n_q; ++qi) {
+            int w = 0;
+            for (int i = 0; i < 64; ++i) h_ids[(size_t) qi * cap + w++] = i; // blk 0 (pages 0..15) resident
+            for (int i = 0; i < 8; ++i) h_ids[(size_t) qi * cap + w++] = n_blks * 64 + i; // tail resident
+            h_steps[(size_t) qi * kStepCount + kStepPos] = n_kv - 1;
+            h_steps[(size_t) qi * kStepCount + kStepNKv] = n_kv;
+            h_steps[(size_t) qi * kStepCount + kStepNBid] = n_kv / (int) s.idx_block;
+            h_steps[(size_t) qi * kStepCount + kStepWidth] = w;
+        }
+        // Full-resident page table vs evicted page table (blks 1..5 have page_table = -1)
+        std::vector<int32_t> h_pt_full(n_pages), h_pt_evict(n_pages);
+        for (int i = 0; i < n_pages; ++i) {
+            h_pt_full[i] = i;
+            h_pt_evict[i] = (i < 16 || i >= n_blks * 16) ? i : -1;
+        }
+        int8_t* d_kq = nullptr; uint16_t* d_ks = nullptr; uint8_t* d_v4 = nullptr;
+        void *hp_kq = nullptr, *hp_ks = nullptr, *hp_v4 = nullptr;
+        int8_t* dev_hkq = nullptr; uint16_t* dev_hks = nullptr; uint8_t* dev_hv4 = nullptr;
+        cudaMalloc(&d_kq, kq_bytes); cudaMalloc(&d_ks, ks_bytes); cudaMalloc(&d_v4, v4_bytes);
+        cudaMemcpy(d_kq, h_kq.data(), kq_bytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ks, h_ks.data(), ks_bytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v4, h_v4.data(), v4_bytes, cudaMemcpyHostToDevice);
+        cudaHostAlloc(&hp_kq, kq_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostAlloc(&hp_ks, ks_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostAlloc(&hp_v4, v4_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        std::memcpy(hp_kq, h_kq.data(), kq_bytes);
+        std::memcpy(hp_ks, h_ks.data(), ks_bytes);
+        std::memcpy(hp_v4, h_v4.data(), v4_bytes);
+        cudaHostGetDevicePointer((void**) &dev_hkq, hp_kq, 0);
+        cudaHostGetDevicePointer((void**) &dev_hks, hp_ks, 0);
+        cudaHostGetDevicePointer((void**) &dev_hv4, hp_v4, 0);
+
+        int32_t *d_pt_full = nullptr, *d_pt_evict = nullptr, *d_ids = nullptr, *d_steps = nullptr;
+        float *d_q = nullptr, *d_scr = nullptr, *d_out_full = nullptr, *d_out_evict = nullptr;
+        const uint64_t scr_f = qsa_decode_attn_scratch_floats(cap, s);
+        cudaMalloc(&d_pt_full, n_pages * sizeof(int32_t));
+        cudaMalloc(&d_pt_evict, n_pages * sizeof(int32_t));
+        cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t));
+        cudaMalloc(&d_steps, h_steps.size() * sizeof(int32_t));
+        cudaMalloc(&d_q, h_q.size() * sizeof(float));
+        cudaMalloc(&d_scr, (size_t) n_q * scr_f * sizeof(float));
+        cudaMalloc(&d_out_full, h_q.size() * sizeof(float));
+        cudaMalloc(&d_out_evict, h_q.size() * sizeof(float));
+        cudaMemcpy(d_pt_full, h_pt_full.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pt_evict, h_pt_evict.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        q4_photon_configure(true, 1.0f, 0);
+        KvHostPools hp{};
+        hp.k_q = dev_hkq; hp.k_scale = dev_hks; hp.v_q4 = dev_hv4;
+        q4_photon_register_pool_host(d_pt_full, n_kv_heads, kHD, KvHostPools{}, s.page_size, n_pages * s.page_size);
+        q4_photon_register_pool_host(d_pt_evict, n_kv_heads, kHD, hp, s.page_size, n_pages * s.page_size);
+
+        QsaAttnPools p_full{}; p_full.k_q = d_kq; p_full.k_scale = d_ks; p_full.v_q4 = d_v4; p_full.page_table = d_pt_full;
+        QsaAttnPools p_evict = p_full; p_evict.page_table = d_pt_evict;
+        qsa_decode_attn_batch(d_q, p_full, d_ids, d_steps, cap, s, d_scr, d_out_full, n_q, nullptr);
+        qsa_decode_attn_batch(d_q, p_evict, d_ids, d_steps, cap, s, d_scr, d_out_evict, n_q, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<float> h_full(h_q.size()), h_evict(h_q.size());
+        cudaMemcpy(h_full.data(), d_out_full, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_evict.data(), d_out_evict, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        double max_abs = 0.0;
+        for (size_t i = 0; i < h_full.size(); ++i)
+            max_abs = std::max(max_abs, std::fabs((double) h_full[i] - (double) h_evict[i]));
+
+        q4_photon_invalidate_pool(d_pt_full, nullptr);
+        q4_photon_invalidate_pool(d_pt_evict, nullptr);
+        q4_photon_configure(false, 1.0f, 0);
+        cudaFree(d_kq); cudaFree(d_ks); cudaFree(d_v4);
+        cudaFreeHost(hp_kq); cudaFreeHost(hp_ks); cudaFreeHost(hp_v4);
+        cudaFree(d_pt_full); cudaFree(d_pt_evict); cudaFree(d_ids); cudaFree(d_steps);
+        cudaFree(d_q); cudaFree(d_scr); cudaFree(d_out_full); cudaFree(d_out_evict);
+        std::printf("photon_hip_parity (k8v4 hybrid evicted host fallback, n_q=%d): max_abs=%.3e\n", n_q, max_abs);
+        if (max_abs > 1e-6) return 1;
+    }
+    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload + k8v4 hybrid evicted + QT=1/2/4 + slots)\n");
     return 0;
 }
