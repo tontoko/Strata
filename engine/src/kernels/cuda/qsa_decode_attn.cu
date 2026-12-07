@@ -1218,6 +1218,11 @@ void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head
 void q4_photon_invalidate_pool(const int32_t* page_table, void* stream) {
     q4_photon_invalidate_page_table(page_table, stream);
 }
+void q4_photon_prefill_sync_atoms(const int32_t* bank_key, const QsaAttnPools& src_pools,
+                                  int64_t p0, int64_t n_kv, const QsaShapes& s, void* stream) {
+    if (s.head_dim != HD || n_kv <= 0) return;
+    q4_photon_run_prefill_sync(bank_key, src_pools, p0, n_kv, s, attn_kv_mode(src_pools), (cudaStream_t) stream);
+}
 int q4_photon_topk_override() { return q4_photon_cfg().topk; }
 bool q4_photon_active() { const auto& c = q4_photon_cfg(); return c.residual || c.pure; }
 #else
@@ -1229,21 +1234,26 @@ void q4_photon_configure(bool residual, float, int topk) {
 void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t, int64_t) {}
 void q4_photon_register_pool_host(const int32_t*, int, int, const KvHostPools&, int64_t, int64_t) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
+void q4_photon_prefill_sync_atoms(const int32_t*, const QsaAttnPools&, int64_t, int64_t, const QsaShapes&, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }
 struct Q4PhotonSlotBanks {};
 struct Q4PhotonSlotMaxBlks {};
 struct Q4PhotonBank {};
-inline bool q4_photon_maybe_run_residual(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
-                                         int64_t, const QsaShapes&, float*, float*, int64_t, int, cudaStream_t) {
-    return false;
+inline Q4PhotonBank* q4_photon_prepare_residual(const int32_t*, int64_t, cudaStream_t, bool& forked) {
+    forked = false;
+    return nullptr;
 }
+inline void q4_photon_finish_residual(Q4PhotonBank*, bool, const float*, const QsaAttnPools&, const int32_t*,
+                                      const int32_t*, int64_t, const QsaShapes&, float*, float*, int64_t, int,
+                                      cudaStream_t) {}
 inline bool q4_photon_prepare_slots(const QsaAttnSlotPools&, int64_t, Q4PhotonSlotBanks&, Q4PhotonSlotMaxBlks&,
                                     Q4PhotonBank*&) {
     return false;
 }
+inline bool q4_photon_fork_slots(const Q4PhotonBank*, cudaStream_t) { return false; }
 inline void q4_photon_run_residual_slots(const float*, const QsaAttnSlotPools&, const Q4PhotonSlotBanks&,
-                                         const Q4PhotonSlotMaxBlks&, const Q4PhotonBank*, const int32_t*,
+                                         const Q4PhotonSlotMaxBlks&, const Q4PhotonBank*, bool, const int32_t*,
                                          const int32_t*, int64_t, const QsaShapes&, float*, float*, int64_t, int,
                                          cudaStream_t) {}
 #endif
@@ -1257,8 +1267,13 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
+    bool photon_forked = false;
+    Q4PhotonBank* photon_bank = q4_photon_prepare_residual(pools.page_table, n_q, st, photon_forked);
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
-    if (!q4_photon_maybe_run_residual(q, pools, ids, steps, cap, s, scratch, attn, n_q, attn_kv_mode(pools), st)) {
+    if (photon_bank) {
+        q4_photon_finish_residual(photon_bank, photon_forked, q, pools, ids, steps, cap, s, scratch, attn, n_q,
+                                  attn_kv_mode(pools), st);
+    } else {
         launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     }
     const cudaError_t e = cudaGetLastError();
@@ -1314,6 +1329,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    const bool photon_forked = photon_on ? q4_photon_fork_slots(photon_first, st) : false;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (pre75_mode != 0) {
 #if defined(__HIPCC__)
@@ -1347,8 +1363,8 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #undef STRATA_ATTN_SLOTS
     }
     if (photon_on) {
-        q4_photon_run_residual_slots(q, pools, photon_sb, photon_smax, photon_first, ids, steps, cap, s, scratch,
-                                     attn, n_q, kv_mode, st);
+        q4_photon_run_residual_slots(q, pools, photon_sb, photon_smax, photon_first, photon_forked, ids, steps, cap,
+                                     s, scratch, attn, n_q, kv_mode, st);
     } else {
         launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
                      (unsigned) n_q, st);
@@ -1471,6 +1487,8 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
+    bool photon_forked = false;
+    Q4PhotonBank* photon_bank = q4_photon_prepare_residual(pools.page_table, 1, st, photon_forked);
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
@@ -1489,7 +1507,9 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     else
         STRATA_ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    if (!q4_photon_maybe_run_residual(q, pools, ids, step, cap, s, scratch, attn, 1, kv_mode, st)) {
+    if (photon_bank) {
+        q4_photon_finish_residual(photon_bank, photon_forked, q, pools, ids, step, cap, s, scratch, attn, 1, kv_mode, st);
+    } else {
         launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, step, attn, 0, (unsigned) s.n_head, 1u, st);
     }
     const cudaError_t e = cudaGetLastError();

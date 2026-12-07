@@ -54,6 +54,8 @@ void q4_photon_register_pool_host(const int32_t* page_table, int n_kv_heads, int
                                   const KvHostPools& host, int64_t page_size,
                                   int64_t max_cells = 0);
 void q4_photon_invalidate_pool(const int32_t* page_table, void* stream);
+void q4_photon_prefill_sync_atoms(const int32_t* bank_key, const QsaAttnPools& src_pools,
+                                  int64_t p0, int64_t n_kv, const QsaShapes& s, void* stream);
 int q4_photon_topk_override();
 bool q4_photon_active();
 

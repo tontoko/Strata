@@ -648,6 +648,10 @@ bool photon_offload_device_is_integrated() {
 uint8_t* photon_offload_uma_register(uint64_t bytes) {
     void* m = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return nullptr;
+#if defined(MADV_HUGEPAGE)
+    // Enable 2 MB THP before hipHostRegister so 128K-512K UMA KV pools use 512x fewer GPU/IOMMU TLB entries.
+    (void) madvise(m, (size_t) bytes, MADV_HUGEPAGE);
+#endif
     if (cudaHostRegister(m, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
         (void) cudaGetLastError();
         munmap(m, (size_t) bytes);
@@ -905,13 +909,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return e != nullptr && e[0] == '1';
         }();
         const bool is_uma = photon_offload_device_is_integrated();
+        bool uma_mmap_zeroed = false;
         static bool logged_alloc = false;
         if (is_uma && !force_coherent) {
 #if !defined(_WIN32)
             h = photon_offload_uma_register(bytes);
-            if (h != nullptr && !logged_alloc) {
-                logged_alloc = true;
-                std::fprintf(stderr, "strata: --photon-offload (UMA): using mmap + hipHostRegister (L2/MALL cached)\n");
+            if (h != nullptr) {
+                uma_mmap_zeroed = true;
+                if (!logged_alloc) {
+                    logged_alloc = true;
+                    std::fprintf(stderr, "strata: --photon-offload (UMA): using mmap + hipHostRegister (THP, L2/MALL cached)\n");
+                }
             }
 #endif
 #if defined(hipHostMallocNonCoherent)
@@ -942,7 +950,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                          (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
-        std::memset(h, 0, (size_t) bytes);
+        // Anonymous mmap pages are already kernel-zeroed and pinned by cudaHostRegister; skip redundant GB-scale memset.
+        bool skip_zero = false;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        skip_zero = uma_mmap_zeroed;
+#endif
+        if (!skip_zero) std::memset(h, 0, (size_t) bytes);
         g_kv_host_bytes += bytes;
         photon_host_cpu = h;
         photon_host_dev = d;

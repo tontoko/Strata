@@ -971,6 +971,110 @@ int main() {
         }
         std::printf("PASS q4_photon_opt3_invariants (reduce8 bit-exact vs reduce12 for G=8)\n");
     }
+    {
+        // Round-4 invariants:
+        // (1) kv_warp_inclusive_scan (Wave32 DPP row_shr 1/2/4/8 + lane-15 cross-row broadcast)
+        uint32_t st4 = 20261207u;
+        auto next_u32 = [&]() -> uint32_t {
+            st4 ^= st4 << 13; st4 ^= st4 >> 17; st4 ^= st4 << 5;
+            return st4;
+        };
+        auto next_f32 = [&]() -> float {
+            return ((float) (next_u32() & 0xffffffu) / (float) 0x800000u - 1.0f) * 8.0f;
+        };
+        for (int trial = 0; trial < 200; ++trial) {
+            int v[32], x[32], ref[32];
+            for (int l = 0; l < 32; ++l) { v[l] = (int) (next_u32() & 1u); x[l] = v[l]; }
+            ref[0] = v[0];
+            for (int l = 1; l < 32; ++l) ref[l] = ref[l - 1] + v[l];
+            for (int sh : {1, 2, 4, 8}) {
+                int tmp[32];
+                for (int l = 0; l < 32; ++l) {
+                    const int row_base = l & ~15;
+                    const int src = l - sh;
+                    tmp[l] = x[l] + (src >= row_base ? x[src] : 0);
+                }
+                for (int l = 0; l < 32; ++l) x[l] = tmp[l];
+            }
+            const int row0_sum = x[15];
+            for (int l = 16; l < 32; ++l) x[l] += row0_sum;
+            for (int l = 0; l < 32; ++l) check(x[l] == ref[l], "kv_warp_inclusive_scan DPP mismatch");
+        }
+        // (2) Flattened (q, i) binary search mapping across varying widths (incl. 0-width queries)
+        const int ws[8] = {515, 0, 515, 128, 0, 2051, 1, 512};
+        int off[9]; off[0] = 0;
+        for (int q = 0; q < 8; ++q) off[q + 1] = off[q] + ws[q];
+        int expect_q = 0, expect_i = 0;
+        for (int g = 0; g < off[8]; ++g) {
+            while (expect_i >= ws[expect_q]) { ++expect_q; expect_i = 0; }
+            int lo = 0, hi = 7;
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) >> 1;
+                if (off[mid] <= g) lo = mid; else hi = mid - 1;
+            }
+            check(lo == expect_q && (g - off[lo]) == expect_i, "kv_stream flattened (q,i) binary search mismatch");
+            ++expect_i;
+        }
+        // (3) Flat copy_block_runs multi-array index mapping for K8V4 (128, 4, 72)
+        const int k8v4_lens[4] = {2048, 64, 1152, 0};
+        const int n0 = k8v4_lens[0] >> 4, n1 = k8v4_lens[1] >> 4, n2 = k8v4_lens[2] >> 4;
+        const int e1 = n0 + n1, e2 = e1 + n2;
+        int seen[3] = {0, 0, 0};
+        for (int idx = 0; idx < e2; ++idx) {
+            int a, i;
+            if (idx < n0) { a = 0; i = idx; }
+            else if (idx < e1) { a = 1; i = idx - n0; }
+            else { a = 2; i = idx - e1; }
+            check(i == seen[a], "copy_block_runs K8V4 index mismatch");
+            ++seen[a];
+        }
+        check(seen[0] == 128 && seen[1] == 4 && seen[2] == 72, "copy_block_runs K8V4 counts mismatch");
+        // (4) Wave-uniform online softmax (dot <= m_run vs dot > m_run) vs 2-exp formulation
+        for (int trial = 0; trial < 50; ++trial) {
+            float m_ref = -FLT_MAX, l_ref = 0.0f, acc_ref[8] = {};
+            float m_new = -FLT_MAX, l_new = 0.0f, acc_new[8] = {};
+            for (int step = 0; step < 64; ++step) {
+                const float dot = next_f32();
+                float v8[8];
+                for (int j = 0; j < 8; ++j) v8[j] = next_f32();
+                const float mn = std::fmax(m_ref, dot);
+                const float eo = (m_ref == -FLT_MAX) ? 0.0f : std::exp(m_ref - mn);
+                const float en = std::exp(dot - mn);
+                l_ref = l_ref * eo + en;
+                for (int j = 0; j < 8; ++j) acc_ref[j] = std::fma(en, v8[j], acc_ref[j] * eo);
+                m_ref = mn;
+                if (dot <= m_new) {
+                    const float e = std::exp(dot - m_new);
+                    l_new += e;
+                    for (int j = 0; j < 8; ++j) acc_new[j] = std::fma(e, v8[j], acc_new[j]);
+                } else {
+                    const float e = (m_new == -FLT_MAX) ? 0.0f : std::exp(m_new - dot);
+                    l_new = std::fma(l_new, e, 1.0f);
+                    for (int j = 0; j < 8; ++j) acc_new[j] = std::fma(acc_new[j], e, v8[j]);
+                    m_new = dot;
+                }
+            }
+            check(std::fabs(m_ref - m_new) == 0.0f, "wave-uniform softmax m mismatch");
+            check(std::fabs(l_ref - l_new) <= 1e-6f * std::max(1.0f, l_ref), "wave-uniform softmax l mismatch");
+            for (int j = 0; j < 8; ++j)
+                check(std::fabs(acc_ref[j] - acc_new[j]) <= 1e-5f * std::max(1.0f, std::fabs(acc_ref[j])),
+                      "wave-uniform softmax acc mismatch");
+        }
+        // (5) Incremental prefill sync range [min(built, first_blk), target) incl. continuation & rollback
+        auto prefill_range = [](int built, int p0, int n_kv, int max_blks) {
+            int target = std::min(n_kv / 64, max_blks);
+            int first_blk = std::min(p0 > 0 ? p0 / 64 : 0, target);
+            int start = std::min(built, first_blk);
+            return std::pair<int, int>{start, target};
+        };
+        check(prefill_range(0, 0, 512, 8192) == std::pair<int, int>(0, 8), "prefill chunk 0 range");
+        check(prefill_range(8, 512, 1024, 8192) == std::pair<int, int>(8, 16), "prefill chunk 1 range");
+        check(prefill_range(1, 100, 150, 8192) == std::pair<int, int>(1, 2), "prefill non-64 continuation");
+        check(prefill_range(500, 1000, 1200, 8192) == std::pair<int, int>(15, 18), "prefill rollback rebuild");
+        check(prefill_range(500, 1000, 1010, 8192) == std::pair<int, int>(15, 15), "prefill rollback tiny chunk");
+        check(prefill_range(0, 512, 1024, 8192) == std::pair<int, int>(0, 16), "prefill after invalidate");
+        std::printf("PASS q4_photon_opt4_invariants (DPP scan + flat resolve/copy + wave-uniform softmax + prefill sync + 512K)\n");
+    }
     std::printf("ALL PHOTON PARITY TESTS PASSED\n");
     return 0;
 }

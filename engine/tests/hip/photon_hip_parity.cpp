@@ -506,16 +506,70 @@ int main() {
         for (size_t i = 0; i < h_full.size(); ++i)
             max_abs = std::max(max_abs, std::fabs((double) h_full[i] - (double) h_evict[i]));
 
+        // Also verify incremental prefill atom sync (chunked build from VRAM staging -> evicted decode with NO host fallback)
+        int32_t* d_pt_prefill = nullptr;
+        float* d_out_prefill = nullptr;
+        cudaMalloc(&d_pt_prefill, n_pages * sizeof(int32_t));
+        cudaMalloc(&d_out_prefill, h_q.size() * sizeof(float));
+        cudaMemcpy(d_pt_prefill, h_pt_evict.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+        q4_photon_register_pool_host(d_pt_prefill, n_kv_heads, kHD, KvHostPools{}, s.page_size, n_pages * s.page_size);
+        // Simulate 2 prefill chunks: [0, 192) then [192, n_kv), reading from VRAM-staged p_full
+        q4_photon_prefill_sync_atoms(d_pt_prefill, p_full, 0, 192, s, nullptr);
+        q4_photon_prefill_sync_atoms(d_pt_prefill, p_full, 192, n_kv, s, nullptr);
+        QsaAttnPools p_prefill = p_full;
+        p_prefill.page_table = d_pt_prefill;
+        qsa_decode_attn_batch(d_q, p_prefill, d_ids, d_steps, cap, s, d_scr, d_out_prefill, n_q, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> h_prefill(h_q.size());
+        cudaMemcpy(h_prefill.data(), d_out_prefill, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        double max_abs_prefill = 0.0;
+        for (size_t i = 0; i < h_full.size(); ++i)
+            max_abs_prefill = std::max(max_abs_prefill, std::fabs((double) h_full[i] - (double) h_prefill[i]));
+
+        // Verify CUDA/HIP Graph capture & replay with concurrent aux-stream fork/join overlap
+        cudaStream_t cap_st = nullptr;
+        cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking);
+        float* d_out_graph = nullptr;
+        cudaMalloc(&d_out_graph, h_q.size() * sizeof(float));
+        cudaMemset(d_out_graph, 0, h_q.size() * sizeof(float));
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaError_t cap_err = cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeGlobal);
+        if (cap_err == cudaSuccess) {
+            qsa_decode_attn_batch(d_q, p_full, d_ids, d_steps, cap, s, d_scr, d_out_graph, n_q, cap_st);
+            cap_err = cudaStreamEndCapture(cap_st, &graph);
+        }
+        double max_abs_graph = 0.0;
+        if (cap_err != cudaSuccess || !graph ||
+            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess ||
+            cudaGraphLaunch(exec, cap_st) != cudaSuccess ||
+            cudaStreamSynchronize(cap_st) != cudaSuccess) {
+            std::fprintf(stderr, "photon_hip_parity: graph capture/replay failed: %s\n",
+                         cudaGetErrorString(cap_err != cudaSuccess ? cap_err : cudaGetLastError()));
+            return 1;
+        }
+        std::vector<float> h_graph(h_q.size());
+        cudaMemcpy(h_graph.data(), d_out_graph, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < h_full.size(); ++i)
+            max_abs_graph = std::max(max_abs_graph, std::fabs((double) h_full[i] - (double) h_graph[i]));
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        cudaFree(d_out_graph);
+        cudaStreamDestroy(cap_st);
+
         q4_photon_invalidate_pool(d_pt_full, nullptr);
         q4_photon_invalidate_pool(d_pt_evict, nullptr);
+        q4_photon_invalidate_pool(d_pt_prefill, nullptr);
         q4_photon_configure(false, 1.0f, 0);
         cudaFree(d_kq); cudaFree(d_ks); cudaFree(d_v4);
         cudaFreeHost(hp_kq); cudaFreeHost(hp_ks); cudaFreeHost(hp_v4);
-        cudaFree(d_pt_full); cudaFree(d_pt_evict); cudaFree(d_ids); cudaFree(d_steps);
-        cudaFree(d_q); cudaFree(d_scr); cudaFree(d_out_full); cudaFree(d_out_evict);
+        cudaFree(d_pt_full); cudaFree(d_pt_evict); cudaFree(d_pt_prefill); cudaFree(d_ids); cudaFree(d_steps);
+        cudaFree(d_q); cudaFree(d_scr); cudaFree(d_out_full); cudaFree(d_out_evict); cudaFree(d_out_prefill);
         std::printf("photon_hip_parity (k8v4 hybrid evicted host fallback, n_q=%d): max_abs=%.3e\n", n_q, max_abs);
-        if (max_abs > 1e-6) return 1;
+        std::printf("photon_hip_parity (k8v4 incremental prefill sync, n_q=%d): max_abs=%.3e\n", n_q, max_abs_prefill);
+        std::printf("photon_hip_parity (k8v4 HIP/CUDA graph overlap, n_q=%d): max_abs=%.3e\n", n_q, max_abs_graph);
+        if (max_abs > 1e-6 || max_abs_prefill > 1e-6 || max_abs_graph > 1e-6) return 1;
     }
-    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload + k8v4 hybrid evicted + QT=1/2/4 + slots)\n");
+    std::printf("PASS photon_hip_parity (VRAM + host-pinned offload + k8v4 hybrid evicted + prefill sync + graph overlap + QT=1/2/4 + slots)\n");
     return 0;
 }

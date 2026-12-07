@@ -61,23 +61,63 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
     return r;
 }
 
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
-__device__ int block_scan(int v, int* warp_sums, int& total) {
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+// 32-lane sub-warp inclusive prefix sum: Wave32 register-only AMD DPP row_shr (1, 2, 4, 8) + 1 cross-row shfl.
+__device__ __forceinline__ int kv_warp_inclusive_scan(int v, int lane) {
     int x = v;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && \
+    (!defined(__AMDGCN_WAVEFRONT_SIZE) || (__AMDGCN_WAVEFRONT_SIZE == 32))
+    x += __builtin_amdgcn_update_dpp(0, x, 0x111, 0xf, 0xf, true);  // row_shr:1
+    x += __builtin_amdgcn_update_dpp(0, x, 0x112, 0xf, 0xf, true);  // row_shr:2
+    x += __builtin_amdgcn_update_dpp(0, x, 0x114, 0xf, 0xf, true);  // row_shr:4
+    x += __builtin_amdgcn_update_dpp(0, x, 0x118, 0xf, 0xf, true);  // row_shr:8
+    const int row0_sum = __shfl(x, 15, 32);
+    if (lane >= 16) x += row0_sum;
+#elif defined(__HIPCC__)
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up(x, o, 32);
+        if (lane >= o) x += y;
+    }
+#else
     for (int o = 1; o < 32; o <<= 1) {
         const int y = __shfl_up_sync(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
+#endif
+    return x;
+}
+
+__device__ __forceinline__ int kv_warp_sum(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && \
+    (!defined(__AMDGCN_WAVEFRONT_SIZE) || (__AMDGCN_WAVEFRONT_SIZE == 32))
+    v += __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
+    v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);
+#elif defined(__HIPCC__)
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+#endif
+    return v;
+}
+
+// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
+__device__ int block_scan(int v, int* warp_sums, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int x = kv_warp_inclusive_scan(v, lane);
     if (lane == 31) warp_sums[w] = x;
     __syncthreads();
     if (w == 0) {
-        int t = warp_sums[lane];
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
-            if (lane >= o) t += y;
-        }
-        warp_sums[lane] = t;
+        warp_sums[lane] = kv_warp_inclusive_scan(warp_sums[lane], lane);
     }
     __syncthreads();
     total = warp_sums[31];
@@ -86,41 +126,95 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+__device__ __forceinline__ void resolve_touch_id(KvStreamMap& m, const int32_t* __restrict__ qi,
+                                                 int i, bool ps4, int page_size, int epoch,
+                                                 int& lookups, int& s_nmiss) {
+    const int c = __ldg(qi + i);
+    const int b = ps4 ? (c >> 2) : (c / page_size);
+    if (i > 0) {
+        const int cp = __ldg(qi + i - 1);
+        if ((ps4 ? (cp >> 2) : (cp / page_size)) == b) return;   // ids are ascending: one lookup per block
+    }
+    ++lookups;
+    const int sl = m.page_table[b];
+    if (sl >= 0) {
+        // Skip redundant global writes when an earlier query in the same batch (e.g. DFlash2 n_q=8)
+        // already stamped this resident slot for the current epoch.
+        if (m.slot_stamp[sl] != epoch) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        }
+    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+        m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+    }
+}
+
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
+    __shared__ int s_off[33];
     const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
-    __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
-    int lookups = 0;
-    for (int q = 0; q < n_q; ++q) {
-        const int width = steps[q * kStepCount + kStepWidth];
-        const int32_t* qi = ids + (long long) q * cap;
-        const bool ps4 = (page_size == 4);
-        for (int i = threadIdx.x; i < width; i += RT) {
-            const int c = qi[i];
-            const int b = ps4 ? (c >> 2) : (c / page_size);
-            if (i > 0) {
-                const int cp = qi[i - 1];
-                if ((ps4 ? (cp >> 2) : (cp / page_size)) == b) continue;   // ids are ascending: one lookup per block
-            }
-            ++lookups;
-            const int sl = m.page_table[b];
-            if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+    if (threadIdx.x == 0) {
+        s_nmiss = 0;
+        s_lookups = 0;
+        if (n_q > 1 && n_q <= 32) {
+            int acc = 0;
+            s_off[0] = 0;
+            for (int q = 0; q < n_q; ++q) {
+                acc += __ldg(steps + q * kStepCount + kStepWidth);
+                s_off[q + 1] = acc;
             }
         }
     }
-    if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
     __syncthreads();
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    int lookups = 0;
+    const bool ps4 = (page_size == 4);
+    if (n_q == 1) {
+        const int width = __ldg(steps + kStepWidth);
+        for (int i = threadIdx.x; i < width; i += RT) {
+            resolve_touch_id(m, ids, i, ps4, page_size, epoch, lookups, s_nmiss);
+        }
+    } else if (n_q <= 32) {
+        // Flatten (q, i) across all queries so all RT=1024 threads stay utilized even at topk=512 (n_q=8).
+        const int total_ids = s_off[n_q];
+        for (int g = threadIdx.x; g < total_ids; g += RT) {
+            int lo = 0, hi = n_q - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) >> 1;
+                if (s_off[mid] <= g) lo = mid;
+                else hi = mid - 1;
+            }
+            resolve_touch_id(m, ids + (long long) lo * cap, g - s_off[lo], ps4, page_size, epoch, lookups, s_nmiss);
+        }
+    } else {
+        for (int q = 0; q < n_q; ++q) {
+            const int width = __ldg(steps + q * kStepCount + kStepWidth);
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                resolve_touch_id(m, qi, i, ps4, page_size, epoch, lookups, s_nmiss);
+            }
+        }
+    }
+    const int wsum = kv_warp_sum(lookups);
+    if ((threadIdx.x & 31) == 0 && wsum > 0) atomicAdd(&s_lookups, wsum);
+    __syncthreads();
+    // Fast exit when every selected block is already resident in the VRAM window (common steady-state case).
+    const int need = s_nmiss;
+    if (need == 0) {
+        if (threadIdx.x == 0) {
+            m.ctl[0] = epoch;
+            m.ctl[2] = 0;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[1] += (unsigned long long) s_lookups;
+            c[2] += 1ull;
+        }
+        return;
+    }
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -204,8 +298,30 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
+// Flat coalesced multi-array 128-bit copy: copies all runs (e.g. K8V4 k_q + k_scale + v_q4 = 204 uint4s)
+// of a missed block in one concurrent burst across 256 threads instead of 3 serialized phases.
+__device__ __forceinline__ void copy_block_runs(const Runs& r, long long b, long long sl) {
+    const int n0 = r.len[0] >> 4;
+    const int n1 = (r.n > 1) ? (r.len[1] >> 4) : 0;
+    const int n2 = (r.n > 2) ? (r.len[2] >> 4) : 0;
+    const int n3 = (r.n > 3) ? (r.len[3] >> 4) : 0;
+    const int e1 = n0 + n1;
+    const int e2 = e1 + n2;
+    const int total = e2 + n3;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        int a, i;
+        if (idx < n0) { a = 0; i = idx; }
+        else if (idx < e1) { a = 1; i = idx - n0; }
+        else if (idx < e2) { a = 2; i = idx - e1; }
+        else { a = 3; i = idx - e2; }
+        const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+        uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+        dst[i] = __ldg(src + i);
+    }
+}
+
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
-__global__ void copy_groups_kernel(KvCopyGroups cg) {
+__global__ void __launch_bounds__(256) copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
     if ((int) g >= cg.ng) return;
     const int need = cg.ctl[g][2];
@@ -214,26 +330,16 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const int32_t* miss_slot = cg.miss_slot[g];
     const Runs r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
-        const long long b = miss_block[k], sl = miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_block_runs(r, miss_block[k], miss_slot[k]);
     }
 }
 
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
-__global__ void copy_kernel(KvStreamMap m, Runs r) {
+__global__ void __launch_bounds__(256) copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     if (need <= 0) return;
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
-        const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_block_runs(r, m.miss_block[k], m.miss_slot[k]);
     }
 }
 
@@ -289,7 +395,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    copy_kernel<<<112, 256, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
@@ -332,7 +438,7 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
-    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
+    copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 256, 0, cs>>>(cg);
     check("copy groups");
 }
 

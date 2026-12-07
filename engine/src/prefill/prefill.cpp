@@ -5319,6 +5319,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+                    if (strata::kernels::q4_photon_active()) {
+                        const strata::kernels::QsaAttnPools sync_pools = staged ? pools_of(m.stage, m.ident_table)
+                                                                                : core::qsa_attn_pools(st);
+                        strata::kernels::q4_photon_prefill_sync_atoms(st.page_table, sync_pools, p0, p0 + T, s, m.cs);
+                    }
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -5545,7 +5550,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
-                    if (staged) strata::kernels::q4_photon_invalidate_pool(st.page_table, m.cs);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -9425,6 +9429,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                     core::qsa_kv_format(st), p0 / s.page_size,
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, cs);
                         }
+                        if (strata::kernels::q4_photon_active()) {
+                            const strata::kernels::QsaAttnPools sync_pools = staged ? pools_of(m.stage, m.ident_table)
+                                                                                    : core::qsa_attn_pools(st);
+                            strata::kernels::q4_photon_prefill_sync_atoms(st.page_table, sync_pools, p0, p0 + T, s, cs);
+                        }
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -9472,7 +9481,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
-                        if (staged) strata::kernels::q4_photon_invalidate_pool(st.page_table, cs);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&

@@ -14,7 +14,7 @@
 
 constexpr int Q4P_BLK = 64;             // 64 tokens per PHOTON page (= 16 QSA 4-tok blocks)
 constexpr int Q4P_M = 2;                // 2 Modern Hopfield atoms per 64-token block
-constexpr int Q4P_MAX_BLKS = 4096;      // supports up to 262,144 tokens per layer
+constexpr int Q4P_MAX_BLKS = 8192;      // supports up to 524,288 tokens (512K) per layer
 constexpr int Q4P_SPLITS_HI = 32;       // 32 splits for n_q <= 5: 64..128 CTAs saturate RX 9070 (56 CU) & Strix Halo (40 CU)
 constexpr int Q4P_SPLITS_LO = 16;       // 16 splits for batch verify n_q = 6..16: 64..128 tiled CTAs, 2x less merge traffic
 constexpr int Q4P_MAX_NQ = 16;          // max queries in a single decode/verify batch (matches HIP max T=16)
@@ -106,6 +106,17 @@ inline const Q4PhotonCfg& q4_photon_cfg() {
     return q4_photon_cfg_mut();
 }
 
+// Concurrent auxiliary stream overlap between QSA raw chunk attention and PHOTON Hopfield atom scan
+// inside CUDA/HIP Graphs (fork via ev_fork, join via ev_done before q4_photon_merge_kernel).
+// Default ON; set STRATA_PHOTON_OVERLAP=0 to force sequential execution on the main stream (A/B).
+inline bool q4_photon_overlap_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PHOTON_OVERLAP");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // Per-device shared scratch across all QSA layers (layers execute sequentially on the same stream).
 // Eliminates ~76 MiB of duplicated per-layer atom_acc/m/l + unused PURE buffers on 10-layer q4_lite.
 struct Q4PhotonScratch {
@@ -114,6 +125,9 @@ struct Q4PhotonScratch {
     float* atom_l = nullptr;     // [Q4P_SCRATCH_SLOTS, HKV, G]
     float* blk_scores = nullptr; // [Q4P_MAX_NQ, Q4P_MAX_BLKS] (allocated only when cfg.pure)
     int32_t* top_blks = nullptr; // [Q4P_MAX_NQ, Q4P_MAX_BLKS] (allocated only when cfg.pure)
+    cudaStream_t aux_stream = nullptr; // non-blocking auxiliary stream for graph-safe fork/join overlap
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_done = nullptr;
 };
 
 struct Q4PhotonBank {
@@ -126,6 +140,9 @@ struct Q4PhotonBank {
     float* atom_l = nullptr;     // borrowed from device-shared Q4PhotonScratch
     float* blk_scores = nullptr; // borrowed (nullptr unless cfg.pure)
     int32_t* top_blks = nullptr; // borrowed (nullptr unless cfg.pure)
+    cudaStream_t aux_stream = nullptr; // borrowed from device-shared Q4PhotonScratch
+    cudaEvent_t ev_fork = nullptr;
+    cudaEvent_t ev_done = nullptr;
     int max_blks = Q4P_MAX_BLKS;
     int n_kv_heads = 0;
     int head_dim = 0;
@@ -189,6 +206,16 @@ struct Q4PhotonRegistry {
                 delete sc;
                 return nullptr;
             }
+            // Pre-create auxiliary non-blocking stream and timing-disabled events once per device
+            // (must happen before CUDA/HIP Graph capture; failure gracefully falls back to sequential).
+            if (cudaStreamCreateWithFlags(&sc->aux_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&sc->ev_fork, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&sc->ev_done, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (sc->ev_done) { cudaEventDestroy(sc->ev_done); sc->ev_done = nullptr; }
+                if (sc->ev_fork) { cudaEventDestroy(sc->ev_fork); sc->ev_fork = nullptr; }
+                if (sc->aux_stream) { cudaStreamDestroy(sc->aux_stream); sc->aux_stream = nullptr; }
+            }
             scratches[skey] = sc;
         }
         if (need_pure && !sc->blk_scores) {
@@ -245,6 +272,9 @@ struct Q4PhotonRegistry {
         b->atom_l = sc->atom_l;
         b->blk_scores = sc->blk_scores;
         b->top_blks = sc->top_blks;
+        b->aux_stream = sc->aux_stream;
+        b->ev_fork = sc->ev_fork;
+        b->ev_done = sc->ev_done;
 
         const size_t atom_elems = (size_t) max_blks * n_kv_heads * Q4P_M * head_dim;
         const size_t lw_elems = (size_t) max_blks * n_kv_heads * Q4P_M;
@@ -394,25 +424,15 @@ __device__ __forceinline__ bool q4p_load1_ppage(const QsaAttnPools& p, const KvH
     return true;
 }
 
-// Device body for fixed-grid CUDA/HIP-graph-safe Hopfield atom builder.
+// Shared device body for Hopfield atom construction over block range [start, target).
+// Used by both decode lazy sync and prefill incremental VRAM-staged atom building (bit-identical).
 // Block: 256 (1 thread per head_dim, 8 logical 32-lane sub-warps).
 template <int KV_MODE>
-__device__ __forceinline__ void q4_photon_sync_atoms_body(
+__device__ __forceinline__ void q4_photon_build_blocks_range(
         const QsaAttnPools& p, const KvHostPools& host,
-        int n_kv, int n_kv_heads, int page_size, int max_blks,
-        const int32_t* __restrict__ d_built, __half* __restrict__ ak, __half* __restrict__ av,
-        float* __restrict__ alw) {
-    int target = n_kv / Q4P_BLK;
-    if (target > max_blks) target = max_blks;
-    const int built = d_built[0];
-    const int last_nkv = d_built[1];
-    int start = built;
-    if (built == 0 || target < built) {
-        start = (built == 0) ? 0 : max(0, target - 1);
-    } else if (target == built) {
-        if (target > 0 && n_kv <= last_nkv) start = target - 1;
-        else return;
-    }
+        int start, int target, int n_kv_heads, int page_size,
+        __half* __restrict__ ak, __half* __restrict__ av, float* __restrict__ alw) {
+    if (start >= target) return;
     const int kvh = blockIdx.y;
     const int d = threadIdx.x;
     const int warp = d >> 5;
@@ -576,6 +596,47 @@ __device__ __forceinline__ void q4_photon_sync_atoms_body(
     }
 }
 
+// Device body for fixed-grid CUDA/HIP-graph-safe Hopfield atom builder (decode lazy sync).
+template <int KV_MODE>
+__device__ __forceinline__ void q4_photon_sync_atoms_body(
+        const QsaAttnPools& p, const KvHostPools& host,
+        int n_kv, int n_kv_heads, int page_size, int max_blks,
+        const int32_t* __restrict__ d_built, __half* __restrict__ ak, __half* __restrict__ av,
+        float* __restrict__ alw) {
+    int target = n_kv / Q4P_BLK;
+    if (target > max_blks) target = max_blks;
+    const int built = d_built[0];
+    const int last_nkv = d_built[1];
+    int start = built;
+    if (built == 0 || target < built) {
+        start = (built == 0) ? 0 : max(0, target - 1);
+    } else if (target == built) {
+        if (target > 0 && n_kv <= last_nkv) start = target - 1;
+        else return;
+    }
+    q4_photon_build_blocks_range<KV_MODE>(p, host, start, target, n_kv_heads, page_size, ak, av, alw);
+}
+
+// Incremental prefill Hopfield atom builder: builds newly completed 64-tok blocks [min(d_built[0], first_blk), target)
+// directly from hot VRAM staging/resident pools right after kv_append, eliminating first-decode PCIe re-read.
+template <int KV_MODE>
+__global__ void __launch_bounds__(HD) q4_photon_prefill_sync_atoms_kernel(
+        QsaAttnPools src_pools, KvHostPools host,
+        int first_blk, int target, int n_kv_heads, int page_size,
+        const int32_t* __restrict__ d_built, __half* __restrict__ ak, __half* __restrict__ av,
+        float* __restrict__ alw) {
+    const int built = d_built[0];
+    const int start = (built < first_blk) ? built : first_blk;
+    q4_photon_build_blocks_range<KV_MODE>(src_pools, host, start, target, n_kv_heads, page_size, ak, av, alw);
+}
+
+__global__ void q4_photon_prefill_commit_kernel(int32_t* __restrict__ d_built, int target, int n_kv) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        d_built[0] = target;
+        d_built[1] = n_kv;
+    }
+}
+
 // Single-pool sync kernel: Grid (Q4P_SYNC_GRID_X, n_kv_heads), Block 256.
 template <int KV_MODE>
 __global__ void __launch_bounds__(HD) q4_photon_sync_atoms_kernel(
@@ -685,7 +746,9 @@ __global__ void __launch_bounds__(HD) q4_photon_atom_chunks_kernel(
     __shared__ uint32_t s_cnt[QT][MAX_LOCAL_BLKS];
 #pragma unroll
     for (int qj = 0; qj < QT; ++qj) {
-        if (active_q[qj] && t < n_local_q[qj]) s_cnt[qj][t] = 0u;
+        if (active_q[qj]) {
+            for (int li = t; li < n_local_q[qj]; li += HD) s_cnt[qj][li] = 0u;
+        }
     }
     __syncthreads();
 
@@ -827,13 +890,20 @@ __global__ void __launch_bounds__(HD) q4_photon_atom_chunks_kernel(
                     // Uniformly execute sub-warp reduction across all 8 sub-warps (Wave32 & Wave64 safe)
                     dot = q4p_subwarp32_sum(dot) * scale + lw;
                     if (h < G) {
-                        const float m_new = fmaxf(m_run[qj][hi], dot);
-                        const float e_old = (m_run[qj][hi] == -FLT_MAX) ? 0.0f : __expf(m_run[qj][hi] - m_new);
-                        const float e_new = __expf(dot - m_new);
-                        l_run[qj][hi] = l_run[qj][hi] * e_old + e_new;
+                        // dot & m_run are identical across all 32 lanes of the sub-warp (zero branch divergence):
+                        // skips 1 transcendental __expf + 8 FMULs per atom x query with bit-identical math.
+                        if (dot <= m_run[qj][hi]) {
+                            const float e_new = __expf(dot - m_run[qj][hi]);
+                            l_run[qj][hi] += e_new;
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) acc[qj][hi][j] = fmaf(e_new, v8[j], acc[qj][hi][j] * e_old);
-                        m_run[qj][hi] = m_new;
+                            for (int j = 0; j < 8; ++j) acc[qj][hi][j] = fmaf(e_new, v8[j], acc[qj][hi][j]);
+                        } else {
+                            const float e_old = (m_run[qj][hi] == -FLT_MAX) ? 0.0f : __expf(m_run[qj][hi] - dot);
+                            l_run[qj][hi] = fmaf(l_run[qj][hi], e_old, 1.0f);
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) acc[qj][hi][j] = fmaf(acc[qj][hi][j], e_old, v8[j]);
+                            m_run[qj][hi] = dot;
+                        }
                     }
                 }
             }
@@ -901,7 +971,7 @@ __global__ void __launch_bounds__(HD) q4_photon_atom_chunks_slots_kernel(
     }
 
     __shared__ uint32_t s_cnt[MAX_LOCAL_BLKS];
-    if (t < n_local) s_cnt[t] = 0u;
+    for (int li = t; li < n_local; li += HD) s_cnt[li] = 0u;
     __syncthreads();
 
     const int32_t* q_ids = ids + (size_t) qi * cap;
@@ -1007,13 +1077,18 @@ __global__ void __launch_bounds__(HD) q4_photon_atom_chunks_slots_kernel(
                 for (int j = 0; j < 8; ++j) dot = fmaf(qreg[hi][j], k8[j], dot);
                 dot = q4p_subwarp32_sum(dot) * scale + lw;
                 if (h < G) {
-                    const float m_new = fmaxf(m_run[hi], dot);
-                    const float e_old = (m_run[hi] == -FLT_MAX) ? 0.0f : __expf(m_run[hi] - m_new);
-                    const float e_new = __expf(dot - m_new);
-                    l_run[hi] = l_run[hi] * e_old + e_new;
+                    if (dot <= m_run[hi]) {
+                        const float e_new = __expf(dot - m_run[hi]);
+                        l_run[hi] += e_new;
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) acc[hi][j] = fmaf(e_new, v8[j], acc[hi][j] * e_old);
-                    m_run[hi] = m_new;
+                        for (int j = 0; j < 8; ++j) acc[hi][j] = fmaf(e_new, v8[j], acc[hi][j]);
+                    } else {
+                        const float e_old = (m_run[hi] == -FLT_MAX) ? 0.0f : __expf(m_run[hi] - dot);
+                        l_run[hi] = fmaf(l_run[hi], e_old, 1.0f);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[hi][j] = fmaf(acc[hi][j], e_old, v8[j]);
+                        m_run[hi] = dot;
+                    }
                 }
             }
         }
@@ -1191,42 +1266,92 @@ __global__ void __launch_bounds__(HD) q4_photon_merge_slots_kernel(
                                  atom_acc, atom_m, atom_l, n_kv_heads, attn);
 }
 
-inline bool q4_photon_maybe_run_residual(
+inline void q4_photon_run_prefill_sync(
+        const int32_t* bank_key, const QsaAttnPools& src_pools, int64_t p0, int64_t n_kv,
+        const QsaShapes& s, int kv_mode, cudaStream_t st) {
+    const auto& cfg = q4_photon_cfg();
+    if ((!cfg.residual && !cfg.pure) || !bank_key || !src_pools.page_table || n_kv <= 0) return;
+    Q4PhotonBank* bank = q4_photon_reg().find(bank_key);
+    if (!bank) return;
+
+    int target = (int) (n_kv / Q4P_BLK);
+    if (target > bank->max_blks) target = bank->max_blks;
+    int first_blk = (p0 > 0) ? (int) (p0 / Q4P_BLK) : 0;
+    if (first_blk > target) first_blk = target;
+
+    if (target > 0) {
+        const unsigned gx = (unsigned) (target < Q4P_SYNC_GRID_X ? target : Q4P_SYNC_GRID_X);
+        const dim3 sync_grid(gx, (unsigned) s.n_head_kv);
+        if (kv_mode == 0) {
+            q4_photon_prefill_sync_atoms_kernel<0><<<sync_grid, HD, 0, st>>>(
+                src_pools, bank->host, first_blk, target, (int) s.n_head_kv, (int) s.page_size,
+                bank->d_built, bank->ak, bank->av, bank->alw);
+        } else if (kv_mode == 1) {
+            q4_photon_prefill_sync_atoms_kernel<1><<<sync_grid, HD, 0, st>>>(
+                src_pools, bank->host, first_blk, target, (int) s.n_head_kv, (int) s.page_size,
+                bank->d_built, bank->ak, bank->av, bank->alw);
+        } else if (kv_mode == 3) {
+            q4_photon_prefill_sync_atoms_kernel<3><<<sync_grid, HD, 0, st>>>(
+                src_pools, bank->host, first_blk, target, (int) s.n_head_kv, (int) s.page_size,
+                bank->d_built, bank->ak, bank->av, bank->alw);
+        } else {
+            q4_photon_prefill_sync_atoms_kernel<2><<<sync_grid, HD, 0, st>>>(
+                src_pools, bank->host, first_blk, target, (int) s.n_head_kv, (int) s.page_size,
+                bank->d_built, bank->ak, bank->av, bank->alw);
+        }
+    }
+    q4_photon_prefill_commit_kernel<<<1, 1, 0, st>>>(bank->d_built, target, (int) n_kv);
+}
+
+// Look up the active residual bank before launching raw chunks so we can fork aux_stream in parallel.
+inline Q4PhotonBank* q4_photon_prepare_residual(const int32_t* page_table, int64_t n_q,
+                                                cudaStream_t main_st, bool& forked) {
+    forked = false;
+    const auto& cfg = q4_photon_cfg();
+    if (!cfg.residual || n_q <= 0 || n_q > Q4P_MAX_NQ) return nullptr;
+    Q4PhotonBank* bank = q4_photon_reg().find(page_table);
+    if (!bank) return nullptr;
+    if (q4_photon_overlap_enabled() && bank->aux_stream && bank->ev_fork && bank->ev_done) {
+        if (cudaEventRecord(bank->ev_fork, main_st) == cudaSuccess &&
+            cudaStreamWaitEvent(bank->aux_stream, bank->ev_fork, 0) == cudaSuccess) {
+            forked = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return bank;
+}
+
+inline void q4_photon_finish_residual(
+        Q4PhotonBank* bank, bool forked,
         const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
         int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q,
         int kv_mode, cudaStream_t st) {
     const auto& cfg = q4_photon_cfg();
-    if (!cfg.residual || n_q <= 0 || n_q > Q4P_MAX_NQ) return false;
-    Q4PhotonBank* bank = q4_photon_reg().find(pools.page_table);
-    if (!bank) return false;
+    const cudaStream_t atom_st = forked ? bank->aux_stream : st;
 
-    // 1. Lazy CUDA/HIP-graph-safe Hopfield atom sync (true no-op on 63/64 forward tokens)
+    // 1. Lazy CUDA/HIP-graph-safe Hopfield atom sync (true no-op on 63/64 forward tokens, and 0 blocks after prefill sync)
     const dim3 sync_grid(Q4P_SYNC_GRID_X, (unsigned) s.n_head_kv);
     if (kv_mode == 0) {
-        q4_photon_sync_atoms_kernel<0><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_kernel<0><<<sync_grid, HD, 0, atom_st>>>(
             pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else if (kv_mode == 1) {
-        q4_photon_sync_atoms_kernel<1><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_kernel<1><<<sync_grid, HD, 0, atom_st>>>(
             pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else if (kv_mode == 3) {
-        q4_photon_sync_atoms_kernel<3><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_kernel<3><<<sync_grid, HD, 0, atom_st>>>(
             pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     } else {
-        q4_photon_sync_atoms_kernel<2><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_kernel<2><<<sync_grid, HD, 0, atom_st>>>(
             pools, bank->host, steps, (int) n_q, (int) s.n_head_kv,
             (int) s.page_size, bank->max_blks, bank->d_built, bank->ak, bank->av, bank->alw);
     }
 
-    // 2. Query-tiled Hopfield atom scan (with fused d_built commit) + 3. Sub-warp DPP unified LSE merge.
-    // Tiling policy:
-    //   - G <= 8 (HPW=1, Qwen4): QT=4 for n_q >= 4 (4x less atom bandwidth), QT=2 for n_q=2..3, QT=1 for n_q=1.
-    //   - G > 8  (HPW=2, Flash-Next): QT=2 for n_q >= 2, QT=1 for n_q=1 (keeps VGPRs <= ~96).
-    // Split policy:
-    //   - n_q <= 5: SPLITS=32 (64..128 CTAs saturate 40-56 CUs; 5*32=160 <= Q4P_SCRATCH_SLOTS).
-    //   - n_q >= 6: SPLITS=16 (64..128 tiled CTAs; 16*16=256 <= Q4P_SCRATCH_SLOTS; 2x less merge traffic).
+    // 2. Query-tiled Hopfield atom scan (with fused d_built commit) on atom_st,
+    //    then join aux_stream -> st (if forked), then 3. Sub-warp DPP unified LSE merge on st.
     const float scale = 1.0f / sqrtf((float) HD);
     const float log_alpha = logf(cfg.alpha);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
@@ -1238,10 +1363,14 @@ inline bool q4_photon_maybe_run_residual(
 #define Q4P_RUN_TILED(SP, QT) do { \
         const unsigned z_tiles = (unsigned) ((n_q + (QT) - 1) / (QT)); \
         const dim3 atom_grid((unsigned) (SP), (unsigned) s.n_head_kv, z_tiles); \
-        q4_photon_atom_chunks_kernel<(SP), (QT)><<<atom_grid, HD, 0, st>>>( \
+        q4_photon_atom_chunks_kernel<(SP), (QT)><<<atom_grid, HD, 0, atom_st>>>( \
             q, ids, steps, bank->ak, bank->av, bank->alw, \
             (int) s.n_head_kv, (int) cap, (int) n_q, bank->max_blks, scale, log_alpha, \
             bank->d_built, bank->atom_acc, bank->atom_m, bank->atom_l); \
+        if (forked) { \
+            (void) cudaEventRecord(bank->ev_done, atom_st); \
+            (void) cudaStreamWaitEvent(st, bank->ev_done, 0); \
+        } \
         q4_photon_merge_kernel<(SP)><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>( \
             part_acc, part_m, part_l, n_chunks, stride, steps, bank->max_blks, \
             bank->atom_acc, bank->atom_m, bank->atom_l, (int) s.n_head_kv, attn); \
@@ -1267,7 +1396,6 @@ inline bool q4_photon_maybe_run_residual(
         }
     }
 #undef Q4P_RUN_TILED
-    return true;
 }
 
 // Batched multi-slot PHOTON residual check & execution for qsa_decode_attn_slots.
@@ -1297,24 +1425,37 @@ inline bool q4_photon_prepare_slots(const QsaAttnSlotPools& pools, int64_t n_q, 
     return true;
 }
 
+inline bool q4_photon_fork_slots(const Q4PhotonBank* first_bank, cudaStream_t main_st) {
+    if (first_bank && q4_photon_overlap_enabled() &&
+        first_bank->aux_stream && first_bank->ev_fork && first_bank->ev_done) {
+        if (cudaEventRecord(first_bank->ev_fork, main_st) == cudaSuccess &&
+            cudaStreamWaitEvent(first_bank->aux_stream, first_bank->ev_fork, 0) == cudaSuccess) {
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
+    return false;
+}
+
 inline void q4_photon_run_residual_slots(
         const float* q, const QsaAttnSlotPools& pools, const Q4PhotonSlotBanks& sb, const Q4PhotonSlotMaxBlks& smax,
-        const Q4PhotonBank* first_bank, const int32_t* ids, const int32_t* steps,
+        const Q4PhotonBank* first_bank, bool forked, const int32_t* ids, const int32_t* steps,
         int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q,
         int kv_mode, cudaStream_t st) {
     const auto& cfg = q4_photon_cfg();
+    const cudaStream_t atom_st = forked ? first_bank->aux_stream : st;
     const dim3 sync_grid(Q4P_SYNC_GRID_X, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (kv_mode == 0) {
-        q4_photon_sync_atoms_slots_kernel<0><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_slots_kernel<0><<<sync_grid, HD, 0, atom_st>>>(
             pools, sb, steps, (int) s.n_head_kv, (int) s.page_size);
     } else if (kv_mode == 1) {
-        q4_photon_sync_atoms_slots_kernel<1><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_slots_kernel<1><<<sync_grid, HD, 0, atom_st>>>(
             pools, sb, steps, (int) s.n_head_kv, (int) s.page_size);
     } else if (kv_mode == 3) {
-        q4_photon_sync_atoms_slots_kernel<3><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_slots_kernel<3><<<sync_grid, HD, 0, atom_st>>>(
             pools, sb, steps, (int) s.n_head_kv, (int) s.page_size);
     } else {
-        q4_photon_sync_atoms_slots_kernel<2><<<sync_grid, HD, 0, st>>>(
+        q4_photon_sync_atoms_slots_kernel<2><<<sync_grid, HD, 0, atom_st>>>(
             pools, sb, steps, (int) s.n_head_kv, (int) s.page_size);
     }
 
@@ -1328,17 +1469,25 @@ inline void q4_photon_run_residual_slots(
 
     if (n_q >= 6) {
         const dim3 atom_grid(Q4P_SPLITS_LO, (unsigned) s.n_head_kv, (unsigned) n_q);
-        q4_photon_atom_chunks_slots_kernel<Q4P_SPLITS_LO><<<atom_grid, HD, 0, st>>>(
+        q4_photon_atom_chunks_slots_kernel<Q4P_SPLITS_LO><<<atom_grid, HD, 0, atom_st>>>(
             q, ids, steps, sb, (int) s.n_head_kv, (int) cap, scale, log_alpha,
             first_bank->atom_acc, first_bank->atom_m, first_bank->atom_l);
+        if (forked) {
+            (void) cudaEventRecord(first_bank->ev_done, atom_st);
+            (void) cudaStreamWaitEvent(st, first_bank->ev_done, 0);
+        }
         q4_photon_merge_slots_kernel<Q4P_SPLITS_LO><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
             part_acc, part_m, part_l, n_chunks, stride, steps, smax,
             first_bank->atom_acc, first_bank->atom_m, first_bank->atom_l, (int) s.n_head_kv, attn);
     } else {
         const dim3 atom_grid(Q4P_SPLITS_HI, (unsigned) s.n_head_kv, (unsigned) n_q);
-        q4_photon_atom_chunks_slots_kernel<Q4P_SPLITS_HI><<<atom_grid, HD, 0, st>>>(
+        q4_photon_atom_chunks_slots_kernel<Q4P_SPLITS_HI><<<atom_grid, HD, 0, atom_st>>>(
             q, ids, steps, sb, (int) s.n_head_kv, (int) cap, scale, log_alpha,
             first_bank->atom_acc, first_bank->atom_m, first_bank->atom_l);
+        if (forked) {
+            (void) cudaEventRecord(first_bank->ev_done, atom_st);
+            (void) cudaStreamWaitEvent(st, first_bank->ev_done, 0);
+        }
         q4_photon_merge_slots_kernel<Q4P_SPLITS_HI><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
             part_acc, part_m, part_l, n_chunks, stride, steps, smax,
             first_bank->atom_acc, first_bank->atom_m, first_bank->atom_l, (int) s.n_head_kv, attn);

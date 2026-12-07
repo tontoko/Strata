@@ -377,6 +377,7 @@ void q4_photon_configure(bool, float, int) {}
 void q4_photon_register_pool(const int32_t*, int, int, const uint16_t*, const uint16_t*, int64_t, int64_t) {}
 void q4_photon_register_pool_host(const int32_t*, int, int, const KvHostPools&, int64_t, int64_t) {}
 void q4_photon_invalidate_pool(const int32_t*, void*) {}
+void q4_photon_prefill_sync_atoms(const int32_t*, const QsaAttnPools&, int64_t, int64_t, const QsaShapes&, void*) {}
 int q4_photon_topk_override() { return 0; }
 bool q4_photon_active() { return false; }
 }
