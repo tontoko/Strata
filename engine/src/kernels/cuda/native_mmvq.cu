@@ -2639,9 +2639,6 @@ bool q8_sm60_on() {
 #endif
 }
 bool q8_inplace_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_Q8_INPLACE");
         const bool yes = v && v[0] == '1' && v[1] == '\0';
@@ -2649,7 +2646,6 @@ bool q8_inplace_on() {
         return yes;
     }();
     return on;
-#endif
 }
 int q8_inplace_min_out() {
     static const int v = [] {
@@ -2659,9 +2655,7 @@ int q8_inplace_min_out() {
     }();
     return v;
 }
-#if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
-#endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
@@ -2769,7 +2763,6 @@ bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_k
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
-#if !defined(__HIPCC__)
     if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
         const auto found = registry.find(weights);
         if (found != registry.end() && found->second.n_in == n_in && found->second.n_out == n_out) {
@@ -2798,7 +2791,6 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             if (!q8_packed_shape(n_in, n_out)) return false;
         }
     }
-#endif
     if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
@@ -2998,21 +2990,12 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 }
 
 bool native_q8_0_inplace_enabled() {
-#if defined(__HIPCC__)
-    return false;
-#else
     return q8_inplace_on();
-#endif
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
-#if defined(__HIPCC__)
-    (void) n_in; (void) n_out;
-    return false;
-#else
     return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
            q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();
-#endif
 }
 
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,

@@ -82,7 +82,11 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
             const int4* w = reinterpret_cast<const int4*>(qs + std::size_t(row) * n_in);
             const half* d = dpl + std::size_t(row) * nb;
             for (int c = lane; c < nch; c += TPR) {
+#if defined(__HIPCC__)
+                const int4 wv = w[c];
+#else
                 const int4 wv = __ldg(w + c);
+#endif
                 const float dw = __half2float(d[c >> 1]);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) {
@@ -157,6 +161,9 @@ inline int sm_count() {
 
 template<int NCOLS, int TPR>
 inline bool configure_smem(std::size_t smem) {
+#if defined(__HIPCC__)
+    return smem <= device_max_smem();
+#else
     static std::size_t configured[64] = {};
     static bool carveout_done[64] = {};
     int dev = 0;
@@ -165,10 +172,8 @@ inline bool configure_smem(std::size_t smem) {
         return smem <= MAX_SMEM;
     }
     if (!carveout_done[dev]) {
-#if !defined(__HIPCC__)
         (void) cudaFuncSetAttribute(kernel<NCOLS, TPR>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
-#endif
         carveout_done[dev] = true;
     }
     if (smem > MAX_SMEM && smem > configured[dev]) {
@@ -179,6 +184,7 @@ inline bool configure_smem(std::size_t smem) {
         configured[dev] = smem;
     }
     return true;
+#endif
 }
 
 template<int NCOLS, int TPR>

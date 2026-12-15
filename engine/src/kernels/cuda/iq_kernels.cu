@@ -18,6 +18,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#include "strata/kernels/hip_unsloth_dp4a.hpp"
 #endif
 #include "s26_tsum.cuh"
 
@@ -7250,6 +7251,31 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            L.gu_type == 40) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        static const bool unsloth_exp8 = [] {
+            const char* v = std::getenv("STRATA_HIP_UNSLOTH_EXP8");
+            const bool on = v != nullptr && v[0] == '1';
+            if (on) std::fprintf(stderr, "strata experts: STRATA_HIP_UNSLOTH_EXP8=1 (hip_unsloth_exp8_gu_fused + hip_unsloth_down_lds)\n");
+            return on;
+        }();
+        bool unsloth_gu_done = false;
+        if (unsloth_exp8) {
+            strata::kernels::hip_unsloth::HipExpertLayout hl{};
+            hl.gu_type = L.gu_type;
+            hl.d_type = L.d_type;
+            hl.n_embd = L.n_embd;
+            hl.n_ff = L.n_ff;
+            hl.gu_row = L.gu_row;
+            hl.d_row = L.d_row;
+            hl.up_off = L.up_off;
+            hl.down_off = L.down_off;
+            hl.tail_off = L.tail_off;
+            hl.had_block = L.had_block;
+            unsloth_gu_done = strata::kernels::hip_unsloth::hip_unsloth_exp8_gu_fused(
+                hl, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, X, hq, s);
+        }
+        if (!unsloth_gu_done) {
+#endif
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         switch (L.gu_type) {
@@ -7272,6 +7298,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 42: native_gu_fused_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: native_gu_fused_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        }
+#endif
         check("native_expert_grouped/gu fused");
     }
 #endif
@@ -7403,6 +7432,29 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 21 || L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        static const bool unsloth_exp8_d = [] {
+            const char* v = std::getenv("STRATA_HIP_UNSLOTH_EXP8");
+            return v != nullptr && v[0] == '1';
+        }();
+        bool unsloth_d_done = false;
+        if (unsloth_exp8_d) {
+            strata::kernels::hip_unsloth::HipExpertLayout hl{};
+            hl.gu_type = L.gu_type;
+            hl.d_type = L.d_type;
+            hl.n_embd = L.n_embd;
+            hl.n_ff = L.n_ff;
+            hl.gu_row = L.gu_row;
+            hl.d_row = L.d_row;
+            hl.up_off = L.up_off;
+            hl.down_off = L.down_off;
+            hl.tail_off = L.tail_off;
+            hl.had_block = L.had_block;
+            unsloth_d_done = strata::kernels::hip_unsloth::hip_unsloth_down_lds(
+                hl, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, hq, out, s);
+        }
+        if (!unsloth_d_done) {
+#endif
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         switch (L.d_type) {
@@ -7422,6 +7474,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 40: native_down_lds_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             default: native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        }
+#endif
         check("native_expert_grouped/down");
         return;
     }
