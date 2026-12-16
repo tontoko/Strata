@@ -2656,9 +2656,9 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     const float scale = 1.0f / sqrtf((float) HD);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     static const bool r97_r12_use = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_R12", true);
-    const bool use64 = batch64 && (n_q > kLegacyAttnSlots || (r97_r12_use && strata::core::r9700_q4_active() && n_q >= 8));
+    const bool use64 = batch64 && !fp8 && (n_q > kLegacyAttnSlots || (r97_r12_use && strata::core::r9700_q4_active() && n_q >= 8));
 #else
-    const bool use64 = batch64 && n_q > kLegacyAttnSlots;
+    const bool use64 = batch64 && !fp8 && n_q > kLegacyAttnSlots;
 #endif
     QsaAttnLegacySlots legacy{};
     QsaAttnSlotPtrs64 compact{};
