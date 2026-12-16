@@ -380,10 +380,15 @@ inline bool staged_group_entry_on() {
     static const bool on = [] {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
         constexpr bool hip = true;
-        const char* rx_iq3 = std::getenv("STRATA_RX_PF_FUSED_IQ3");
+        const char* rx_iq = std::getenv("STRATA_RX_PF_FUSED_IQ");
+        const bool rx_iq_on = (rx_iq != nullptr && rx_iq[0] != '\0')
+                                  ? (rx_iq[0] == '1' && rx_iq[1] == '\0')
+                                  : [] {
+                                        const char* rx_iq3 = std::getenv("STRATA_RX_PF_FUSED_IQ3");
+                                        return rx_iq3 != nullptr && rx_iq3[0] == '1' && rx_iq3[1] == '\0';
+                                    }();
         const char* pf_fz = std::getenv("STRATA_PF_FUSED");
-        if (rx_iq3 != nullptr && rx_iq3[0] == '1' && rx_iq3[1] == '\0' &&
-            !(pf_fz != nullptr && pf_fz[0] == '0'))
+        if (rx_iq_on && !(pf_fz != nullptr && pf_fz[0] == '0'))
             return true;
 #else
         constexpr bool hip = false;

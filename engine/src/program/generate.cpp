@@ -123,6 +123,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -1386,6 +1387,8 @@ struct Options {
     /// --serve: leading system/developer role token IDs for --prompt-cache-root (independent of --tail-role-token).
     /// Empty uses Qwen4 defaults {8678, 33259} when --turn-token is 248045.
     std::vector<int64_t> root_role_tokens;
+    /// --serve: explicit BOS token ID allowed at index 0 before the first turn for --prompt-cache-root (-1 = none).
+    int64_t root_bos_token = -1;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
@@ -4609,6 +4612,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--root-role-token") o.root_role_tokens.push_back(std::atoll(next("--root-role-token")));
+        else if (a == "--root-bos-token") o.root_bos_token = std::atoll(next("--root-bos-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
         else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
@@ -20371,7 +20375,7 @@ int main(int argc, char** argv) {
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0, bt_proposed = 0;   // bt_accepted/bt_proposed: --batch-mtp proposals
-        int bt_solo_t_max = 0, bt_batch_rows_max = 0, bt_active_slots_max = 0;
+        int bt_batch_per_slot_t_max = 0, bt_batch_rows_max = 0, bt_active_slots_max = 0;
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -21856,7 +21860,8 @@ int main(int argc, char** argv) {
             bt_batch_rows_max = std::max(bt_batch_rows_max, S);
             bt_active_slots_max = std::max(bt_active_slots_max, A);
             for (int a = 0; a < A; ++a) {
-                bt_solo_t_max = std::max(bt_solo_t_max, nrow[a]);
+                bt_batch_per_slot_t_max = std::max(bt_batch_per_slot_t_max, nrow[a]);
+                strata::dispatch::batch_slot_rows(nrow[a]);
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 if (nrow[a] > 1) {
@@ -22318,14 +22323,31 @@ int main(int argc, char** argv) {
                                      (long long) bt_df2_backoff_windows, batch_df2_max_active);
                     }
                     bt_df2_backoff_windows = 0;
+                    {
+                        const strata::kernels::Df2SmallmWmmaStats wst = strata::kernels::df2_smallm_wmma_stats();
+                        const uint64_t wtot = wst.wmma_q4_k16_calls + wst.wmma_q4_u2_calls + wst.wmma_q8_u2_calls;
+                        if (wtot + wst.fallback_calls + wst.batch_gt8_calls > 0) {
+                            std::fprintf(stderr,
+                                         "strata batch: DFlash2 small-M WMMA dispatch: active=%d wmma_total=%llu "
+                                         "(q4_k16=%llu q4_u2=%llu q8_u2=%llu) fallback=%llu batch_gt8=%llu\n",
+                                         strata::kernels::df2_smallm_wmma_active() ? 1 : 0,
+                                         (unsigned long long) wtot,
+                                         (unsigned long long) wst.wmma_q4_k16_calls,
+                                         (unsigned long long) wst.wmma_q4_u2_calls,
+                                         (unsigned long long) wst.wmma_q8_u2_calls,
+                                         (unsigned long long) wst.fallback_calls,
+                                         (unsigned long long) wst.batch_gt8_calls);
+                        }
+                    }
                 }
 #endif
                 std::fprintf(stderr, "strata batch breakdown (ms/window): commit_sync %.2f, emit_host %.2f, "
                                      "emit_df2_launch %.2f, emit_df2_finish %.2f, emit_df2_defer %.2f, emit_mtp %.2f; "
-                                     "solo_t_max=%d batch_window_rows_max=%d active_slots_max=%d\n",
+                                     "solo_t_max=%d batch_per_slot_t_max=%d batch_window_rows_max=%d active_slots_max=%d\n",
                              bt_commit_sync / w, bt_emit_host / w, bt_emit_df2_launch / w, bt_emit_df2_finish / w,
                              bt_emit_df2_defer / w, bt_emit_mtp / w,
-                             bt_solo_t_max, bt_batch_rows_max, bt_active_slots_max);
+                             strata::dispatch::Stats::get().solo_t_max(), bt_batch_per_slot_t_max,
+                             bt_batch_rows_max, bt_active_slots_max);
                 if (batch_mtp) {
                     const int64_t denom = bt_proposed;
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
@@ -22335,7 +22357,7 @@ int main(int argc, char** argv) {
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_commit_sync = bt_emit_host = bt_emit_df2_launch = bt_emit_df2_finish = bt_emit_df2_defer = bt_emit_mtp = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_proposed = bt_adapt_rounds = bt_adapt_swaps = 0;
-                bt_solo_t_max = bt_batch_rows_max = bt_active_slots_max = 0;
+                bt_batch_per_slot_t_max = bt_batch_rows_max = bt_active_slots_max = 0;
             }
             return true;
         };
@@ -27914,6 +27936,7 @@ int main(int argc, char** argv) {
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
                 strata::program::PromptCacheRootConfig root_cfg;
                 root_cfg.leading_role_tokens = o.root_role_tokens;
+                root_cfg.bos_token = o.root_bos_token;
                 root_at = strata::program::prompt_cache_root_boundary(
                     ids, last_turn, o.turn_token, o.prompt_cache_root, root_cfg);
             }

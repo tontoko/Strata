@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -18,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -39,6 +41,13 @@ inline constexpr bool kDf2PdlPrefetch = false;
 #endif
 int g_gemm_variant = 0;   // bench only (df2_gemm_variant)
 int g_attn_variant = 0;   // bench only (df2_attention_variant)
+std::atomic<uint64_t> g_df2_wmma_q4_k16_calls{0};
+std::atomic<uint64_t> g_df2_wmma_q4_u2_calls{0};
+std::atomic<uint64_t> g_df2_wmma_q8_u2_calls{0};
+std::atomic<uint64_t> g_df2_fallback_calls{0};
+std::atomic<uint64_t> g_df2_batch_gt8_calls{0};
+std::atomic<uint64_t> g_df2_wmma_by_ncols[9]{};
+std::atomic<uint64_t> g_df2_fallback_by_ncols[9]{};
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -3666,6 +3675,19 @@ bool df2_smallm_wmma_active() {
     return false;
 #endif
 }
+Df2SmallmWmmaStats df2_smallm_wmma_stats() {
+    Df2SmallmWmmaStats s{};
+    s.wmma_q4_k16_calls = g_df2_wmma_q4_k16_calls.load(std::memory_order_relaxed);
+    s.wmma_q4_u2_calls = g_df2_wmma_q4_u2_calls.load(std::memory_order_relaxed);
+    s.wmma_q8_u2_calls = g_df2_wmma_q8_u2_calls.load(std::memory_order_relaxed);
+    s.fallback_calls = g_df2_fallback_calls.load(std::memory_order_relaxed);
+    s.batch_gt8_calls = g_df2_batch_gt8_calls.load(std::memory_order_relaxed);
+    for (int i = 0; i < 9; ++i) {
+        s.wmma_by_ncols[i] = g_df2_wmma_by_ncols[i].load(std::memory_order_relaxed);
+        s.fallback_by_ncols[i] = g_df2_fallback_by_ncols[i].load(std::memory_order_relaxed);
+    }
+    return s;
+}
 void df2_attention_variant(int v) { g_attn_variant = v; }
 
 // The Q4_0 variant by matrix size (rows = all the launch's output rows).  Default 17 (two warps a block, two rows a warp, unroll 2) on non-sm_120 CUDA.
@@ -3746,6 +3768,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     cudaStream_t st = (cudaStream_t) stream;
     if (ncols > 8) {
+        g_df2_batch_gt8_calls.fetch_add(1, std::memory_order_relaxed);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         int dev = 0;
         if (g_gemm_variant == 0 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
@@ -3825,13 +3848,21 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         for (int i = 0; i < n; ++i)
             if ((mats[i].n_out & 15) != 0) all16 = false;
         if (all16) {
+            g_df2_wmma_by_ncols[ncols].fetch_add(1, std::memory_order_relaxed);
             if (mats[0].q4) {
-                if (rows >= 16384 || n_in >= 8192)
+                if (rows >= 16384 || n_in >= 8192) {
+                    g_df2_wmma_q4_k16_calls.fetch_add(1, std::memory_order_relaxed);
+                    strata::dispatch::notef("dflash2 gemm: wmma_q4_k16 ncols=%ld", (long) ncols);
                     gemm_rdna_wmma_kernel<true, 16><<<rows / 16, 512, 0, st>>>(segs, xqp, xd, n_in, ncols);
-                else
+                } else {
+                    g_df2_wmma_q4_u2_calls.fetch_add(1, std::memory_order_relaxed);
+                    strata::dispatch::notef("dflash2 gemm: wmma_q4_u2 ncols=%ld", (long) ncols);
                     gemm_rdna_wmma_u2_kernel<true><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                }
                 check("gemm4_rdna_wmma");
             } else {
+                g_df2_wmma_q8_u2_calls.fetch_add(1, std::memory_order_relaxed);
+                strata::dispatch::notef("dflash2 gemm: wmma_q8_u2 ncols=%ld", (long) ncols);
                 gemm_rdna_wmma_u2_kernel<false><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
                 check("gemm8_rdna_wmma");
             }
@@ -3840,6 +3871,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }
 #endif
 #endif
+    g_df2_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    if (ncols >= 0 && ncols <= 8) g_df2_fallback_by_ncols[ncols].fetch_add(1, std::memory_order_relaxed);
+    strata::dispatch::notef("dflash2 gemm: fallback ncols=%ld q4=%ld", (long) ncols, (long) (mats[0].q4 ? 1 : 0));
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
