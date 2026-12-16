@@ -21,6 +21,10 @@ struct PromptCacheRootConfig {
     // Empty uses Qwen4 defaults {\n, \n\n} when turn_token == kDefaultChatTurnToken.
     std::vector<int64_t> role_delim_tokens;
     bool check_role_delim = true;
+    // Explicit BOS token ID allowed at index 0 before the first turn (-1 = never skip an arbitrary leading token).
+    int64_t bos_token = -1;
+    // When true, allow leading role-delimiter tokens (e.g. "\n") before the first turn (default false).
+    bool allow_leading_delims = false;
 };
 
 inline bool is_leading_system_role_token(int64_t role_token, int64_t turn_token,
@@ -65,16 +69,17 @@ inline int64_t prompt_cache_root_boundary(const std::vector<int64_t>& ids, int64
                                           int64_t prompt_cache_root, const PromptCacheRootConfig& cfg = {}) {
     if (prompt_cache_root <= 0 || turn_token < 0 || last_turn <= 1 || last_turn > int64_t(ids.size())) return -1;
 
-    // Skip leading newline/blank tokens before the first turn, or a single leading BOS token if
-    // immediately followed by a verified leading system turn header.
+    // Skip ONLY an explicitly configured BOS token at index 0 (and optional leading role-delimiter
+    // tokens when allow_leading_delims is explicitly enabled). Never skip arbitrary unknown tokens.
     int64_t start = 0;
-    while (start < last_turn && ids[std::size_t(start)] != turn_token &&
-           is_role_delim_token(ids[std::size_t(start)], turn_token, cfg)) {
+    if (cfg.bos_token >= 0 && start < last_turn && ids[std::size_t(start)] == cfg.bos_token &&
+        ids[std::size_t(start)] != turn_token) {
         ++start;
     }
-    if (start < last_turn && ids[std::size_t(start)] != turn_token) {
-        if (start == 0 && 1 < last_turn && is_leading_system_turn_header(ids, 1, last_turn, turn_token, cfg)) {
-            start = 1;
+    if (cfg.allow_leading_delims) {
+        while (start < last_turn && ids[std::size_t(start)] != turn_token &&
+               is_role_delim_token(ids[std::size_t(start)], turn_token, cfg)) {
+            ++start;
         }
     }
 

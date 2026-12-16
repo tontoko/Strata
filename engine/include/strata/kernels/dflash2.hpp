@@ -79,6 +79,17 @@ void df2_attention_chunk(int ck);
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
 /// True when opt-in STRATA_DFLASH_SMALLM_WMMA=1 is active on a supported RDNA3/3.5 (gfx11_wmma) or RDNA4 (gfx12_wmma) device.
 bool df2_smallm_wmma_active();
+/// Host-side dispatch counters for DFlash2 GEMM small-M RDNA WMMA vs fallback (zero GPU overhead).
+struct Df2SmallmWmmaStats {
+    uint64_t wmma_q4_k16_calls = 0;     ///< gemm_rdna_wmma_kernel<true, 16>
+    uint64_t wmma_q4_u2_calls = 0;      ///< gemm_rdna_wmma_u2_kernel<true>
+    uint64_t wmma_q8_u2_calls = 0;      ///< gemm_rdna_wmma_u2_kernel<false>
+    uint64_t fallback_calls = 0;        ///< ncols <= 8 calls that fell through to non-small-M-WMMA kernels
+    uint64_t batch_gt8_calls = 0;       ///< top-level df2_gemm calls with ncols > 8
+    uint64_t wmma_by_ncols[9] = {};     ///< small-M WMMA dispatches indexed by ncols (0..8)
+    uint64_t fallback_by_ncols[9] = {}; ///< fallback dispatches indexed by ncols (0..8)
+};
+Df2SmallmWmmaStats df2_smallm_wmma_stats();
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].

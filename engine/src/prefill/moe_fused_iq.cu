@@ -27,6 +27,7 @@
 #include "strata/prefill/fused_tq_default.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -3502,21 +3503,83 @@ bool kqp_strix_h11p_wanted() {
     const int m = strata::core::kqp_amd_pf_mode();
     return kqp_strix_pf_on() && (m == 0 || m == 1);
 }
-// Opt-in OFF-by-default RX (gfx12) fused prompt experts for IQ3_XXS / i-quant downs (type 18 etc.)
-// without enabling R9700 globally. 0/unset = disabled (zero effect on Exact track).
-bool rx_pf_fused_iq3_on() {
+// Opt-in OFF-by-default RX (gfx12) fused prompt experts strictly for verified IQ2/IQ3 family pairs
+// {IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ3_S(21), IQ2_S(22)} x {IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ3_S(21), IQ2_S(22)}
+// (used by Qwen4 GSQ-RCO-IQ3_XXS) without enabling R9700 globally.
+// Primary switch: STRATA_RX_PF_FUSED_IQ=1 (backward-compatible alias: STRATA_RX_PF_FUSED_IQ3=1).
+// 0/unset = disabled (zero effect on Exact track).
+bool rx_pf_fused_iq_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_RX_PF_FUSED_IQ3");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        const char* v = std::getenv("STRATA_RX_PF_FUSED_IQ");
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+        const char* alias = std::getenv("STRATA_RX_PF_FUSED_IQ3");
+        return alias != nullptr && alias[0] == '1' && alias[1] == '\0';
     }();
     return on;
 }
-bool rx_iq3_down_ok(int t) {
+int rx_fused_iq_type_idx(int t) {
+    switch (t) {
+        case T_IQ2_XXS: return 0;
+        case T_IQ2_XS:  return 1;
+        case T_IQ3_XXS: return 2;
+        case T_IQ3_S:   return 3;
+        case T_IQ2_S:   return 4;
+        default:        return -1;
+    }
+}
+constexpr int kRxFusedIqTypes[5] = {T_IQ2_XXS, T_IQ2_XS, T_IQ3_XXS, T_IQ3_S, T_IQ2_S};
+constexpr const char* kRxFusedIqNames[5] = {"iq2_xxs", "iq2_xs", "iq3_xxs", "iq3_s", "iq2_s"};
+bool rx_fused_iq_down_ok(int t) {
     if constexpr (D_ROWS_K % 256 == 0) {
-        return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S ||
-               t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
+        return rx_fused_iq_type_idx(t) >= 0;
     }
     return false;
+}
+bool rx_fused_iq_pair_ok(int gu_type, int d_type) {
+    if constexpr (D_ROWS_K % 256 == 0) {
+        return rx_fused_iq_type_idx(gu_type) >= 0 && rx_fused_iq_type_idx(d_type) >= 0;
+    }
+    return false;
+}
+std::atomic<uint64_t> g_rx_iq_pair_dispatches[5][5]{};
+void print_rx_fused_iq_summary() {
+    uint64_t total = 0;
+    for (int i = 0; i < 5; ++i)
+        for (int j = 0; j < 5; ++j)
+            total += g_rx_iq_pair_dispatches[i][j].load(std::memory_order_relaxed);
+    if (total == 0) return;
+    std::string pairs;
+    bool first = true;
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            const uint64_t n = g_rx_iq_pair_dispatches[i][j].load(std::memory_order_relaxed);
+            if (n == 0) continue;
+            char b[96];
+            std::snprintf(b, sizeof b, "%s%d/%d(%s/%s):%llu", first ? "" : ", ",
+                          kRxFusedIqTypes[i], kRxFusedIqTypes[j],
+                          kRxFusedIqNames[i], kRxFusedIqNames[j],
+                          (unsigned long long) n);
+            pairs += b;
+            first = false;
+        }
+    }
+    std::fprintf(stderr, "strata prefill: STRATA_RX_PF_FUSED_IQ dispatch summary (native_w11_kernel): total=%llu pairs={%s}\n",
+                 (unsigned long long) total, pairs.c_str());
+}
+void record_rx_fused_iq_dispatch(int gu_type, int d_type) {
+    const int gi = rx_fused_iq_type_idx(gu_type);
+    const int di = rx_fused_iq_type_idx(d_type);
+    if (gi < 0 || di < 0) return;
+    g_rx_iq_pair_dispatches[gi][di].fetch_add(1, std::memory_order_relaxed);
+    static std::once_flag once_banner;
+    std::call_once(once_banner, [] {
+        std::fprintf(stderr, "strata prefill: STRATA_RX_PF_FUSED_IQ=1 active on gfx12 (verified IQ2/IQ3 pairs on native_w11_kernel)\n");
+        std::atexit(print_rx_fused_iq_summary);
+    });
+    char dbuf[128];
+    std::snprintf(dbuf, sizeof dbuf, "prefill rx_fused_iq: gu=%d(%s) d=%d(%s)",
+                  gu_type, kRxFusedIqNames[gi], d_type, kRxFusedIqNames[di]);
+    strata::dispatch::note(dbuf);
 }
 #endif
 bool gu_covered(int t) {
@@ -3680,7 +3743,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
     if (((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_d_ok(t)) return true;
-    if (d.w12 && rx_pf_fused_iq3_on() && rx_iq3_down_ok(t)) return true;
+    if (d.w12 && rx_pf_fused_iq_on() && rx_fused_iq_down_ok(t)) return true;
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
@@ -4222,15 +4285,11 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         if (d.ok && ((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_takes_pair(gu_type, d_type)) return true;
     }
-    // Opt-in RX (gfx12) fused prompt expert path for IQ3_XXS / i-quant pairs (STRATA_RX_PF_FUSED_IQ3=1, default OFF).
-    if (rx_pf_fused_iq3_on()) {
+    // Opt-in RX (gfx12) fused prompt expert path strictly for verified IQ2/IQ3 pairs
+    // (STRATA_RX_PF_FUSED_IQ=1, alias STRATA_RX_PF_FUSED_IQ3=1, default OFF).
+    if (rx_pf_fused_iq_on()) {
         const DevInfo& d = dev_info();
-        if (d.ok && d.w12 && gu_covered(gu_type) && d_covered_on(d_type, d)) {
-            static std::atomic<bool> logged_rx_iq3{false};
-            if (!logged_rx_iq3.exchange(true, std::memory_order_relaxed)) {
-                std::fprintf(stderr, "strata prefill: STRATA_RX_PF_FUSED_IQ3=1 active on gfx12 (native_w11_kernel for gu=%d d=%d)\n",
-                             gu_type, d_type);
-            }
+        if (d.ok && d.w12 && rx_fused_iq_pair_ok(gu_type, d_type)) {
             return true;
         }
     }
@@ -4464,7 +4523,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const bool gu_ok = gu_covered(g.gu_type) &&
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
 #if defined(__HIPCC__)
-                        || (d.w12 && (r9700_fused_moe_on() || rx_pf_fused_iq3_on())) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
+                        || (d.w12 && (r9700_fused_moe_on() || (rx_pf_fused_iq_on() && rx_fused_iq_pair_ok(g.gu_type, g.d_type)))) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
 #endif
                        );
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
@@ -4748,6 +4807,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
             std::exit(1);
+        }
+        if (d.w12 && rx_pf_fused_iq_on() && rx_fused_iq_pair_ok(g.gu_type, g.d_type)) {
+            record_rx_fused_iq_dispatch(g.gu_type, g.d_type);
         }
         const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / NW_ROWS),
                                                            (int64_t) d.sms * (occ_gu ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));

@@ -170,6 +170,51 @@ Dflash2Drafter::~Dflash2Drafter() {
                      rounds_2br, rounds_2br > 0 ? ms_2br_gpu / rounds_2br : 0.0,
                      (ms_gpu + ms_eagle_gpu + ms_2br_gpu) / denom);
     }
+    {
+        const kernels::Df2SmallmWmmaStats st = kernels::df2_smallm_wmma_stats();
+        const uint64_t wmma_total = st.wmma_q4_k16_calls + st.wmma_q4_u2_calls + st.wmma_q8_u2_calls;
+        const uint64_t total = wmma_total + st.fallback_calls + st.batch_gt8_calls;
+        static std::atomic<uint64_t> last_printed_total{0};
+        if (total > 0 && last_printed_total.exchange(total, std::memory_order_relaxed) != total) {
+            auto fmt_hist = [](const uint64_t h[9]) {
+                std::string s = "{";
+                bool first = true;
+                for (int c = 1; c <= 8; ++c) {
+                    if (h[c] == 0) continue;
+                    char b[48];
+                    std::snprintf(b, sizeof b, "%s%d:%llu", first ? "" : ",", c, (unsigned long long) h[c]);
+                    s += b;
+                    first = false;
+                }
+                s += "}";
+                return s;
+            };
+            const std::string wh = fmt_hist(st.wmma_by_ncols);
+            const std::string fh = fmt_hist(st.fallback_by_ncols);
+            std::fprintf(stderr,
+                         "strata dflash2: small-M WMMA dispatch: active=%d wmma_total=%llu (q4_k16=%llu q4_u2=%llu q8_u2=%llu) "
+                         "fallback=%llu batch_gt8=%llu wmma_ncols=%s fallback_ncols=%s\n",
+                         kernels::df2_smallm_wmma_active() ? 1 : 0,
+                         (unsigned long long) wmma_total,
+                         (unsigned long long) st.wmma_q4_k16_calls,
+                         (unsigned long long) st.wmma_q4_u2_calls,
+                         (unsigned long long) st.wmma_q8_u2_calls,
+                         (unsigned long long) st.fallback_calls,
+                         (unsigned long long) st.batch_gt8_calls,
+                         wh.c_str(), fh.c_str());
+            char dbuf[256];
+            std::snprintf(dbuf, sizeof dbuf,
+                          "dflash2 smallm_wmma summary: active=%d wmma=%llu q4_k16=%llu q4_u2=%llu q8_u2=%llu fallback=%llu gt8=%llu",
+                          kernels::df2_smallm_wmma_active() ? 1 : 0,
+                          (unsigned long long) wmma_total,
+                          (unsigned long long) st.wmma_q4_k16_calls,
+                          (unsigned long long) st.wmma_q4_u2_calls,
+                          (unsigned long long) st.wmma_q8_u2_calls,
+                          (unsigned long long) st.fallback_calls,
+                          (unsigned long long) st.batch_gt8_calls);
+            strata::dispatch::note(dbuf);
+        }
+    }
     for (cudaGraphExec_t& e : exec_eagle_)
         if (e) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t& e : exec_2br_)
