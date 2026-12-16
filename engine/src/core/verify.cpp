@@ -3926,14 +3926,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
+        const strata::core::NativeRouterMode nr_mode = strata::core::native_router_mode();
+        const bool nr_256x8_override = (NE == 256 && K == 8 && nr_mode != strata::core::NativeRouterMode::kOff);
+        const bool nr_aux_eligible = ar_on() && native_moe_combine_enabled() && dec_batch &&
+                                     shared_expert_native_bf16_enabled() && n >= 1 && n <= 16;
+        const bool want_sgi = nr_256x8_override
+                                  ? (strata::core::native_router_aux_enabled() && nr_aux_eligible && g_lfuse_gate())
+                                  : (lfuse_on(n) && g_lfuse_gate());
 #ifdef STRATA_WITH_LOOP
-        const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = (!has_gate_l && want_sgi) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #else
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = want_sgi ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
         bool rsh_coop_done = false;
         moe_ac_done_[grp] = false;
+        const char* router_path = "per_token";
+        bool router_batched_native = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -3997,18 +4006,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
 #endif
-        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
+        // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt or STRATA_NATIVE_ROUTER) the 256 x 8 for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr &&
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
                                         native_router_enabled() &&
-                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+                                        ((n > 1 && NE == 512 && K == 10) ||
+                                         (n >= 1 && (strata::core::q4_router_fast(NE, K) || nr_256x8_override)));
 #endif
         if (rsh_coop_done) {
             // Router + ScalarGate + VRAM-sorted RoutePlan + SharedGU + SwiGLU+Q8 + SharedDown already done in 1 coop launch!
+            router_path = "rsh_coop";
+            router_batched_native = true;
         } else
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
             try {
+                router_path = "loop";
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
@@ -4033,7 +4046,69 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
+                router_batched_native = true;
 #ifdef STRATA_Q4_OPT
+                if (nr_256x8_override) {
+                    static std::atomic<bool> logged_nr{false};
+                    if (!logged_nr.exchange(true, std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "strata verify: STRATA_NATIVE_ROUTER=%s active for %lldx%lld (q4_opt_lossy=%d)\n",
+                                     strata::core::native_router_mode_name(nr_mode), (long long) NE, (long long) K,
+                                     strata::core::q4_opt_lossy() ? 1 : 0);
+                    }
+                    using strata::core::NativeRouterMode;
+                    if (nr_mode == NativeRouterMode::kMmvf) {
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                  NE, n, cs);
+                        router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                        router_path = "native_256x8_mmvf_top10";
+                    } else if (nr_mode == NativeRouterMode::kTopk) {
+                        if (n == 1)
+                            bf16_gemv_fp32_mmvf(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE, N, NE, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE, N, NE, n, cs);
+                        native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                        router_path = "native_256x8_cols_topk";
+                    } else if (nr_mode == NativeRouterMode::kStandard) {
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                  NE, n, cs);
+                        native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                        router_path = "native_256x8_standard";
+                    } else if (nr_mode == NativeRouterMode::kAux) {
+                        if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                            sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                     logits_ + tb * NE, NE, N, NE, n,
+                                                                     (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                        if (!sg_ready)
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                      NE, n, cs);
+                        native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                        router_path = sg_ready ? "native_256x8_aux" : "native_256x8_standard";
+                    } else {   // NativeRouterMode::kLogits (RT5)
+                        if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                            sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                     logits_ + tb * NE, NE, N, NE, n,
+                                                                     (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                        if (!sg_ready)
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                      NE, n, cs);
+                        static const bool route_w64_on = [] {
+                            const char* v = std::getenv("STRATA_ROUTE_W64");
+                            return v == nullptr || v[0] == '\0' || v[0] != '0';
+                        }();
+                        const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+                        if (ar_on() && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                            route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                                 hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                                 (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                                 (long long) max_t_ * K, cs, m_plan_err_);
+                            plan_fused = true;
+                            router_path = "native_256x8_route_plan";
+                        } else {
+                            native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                            router_path = "native_256x8_logits";
+                        }
+                    }
+                } else {
                 bool router_fused_done = false;
                 if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
                     router_gemv_and_plan_256x8_enabled()) {
@@ -4053,6 +4128,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (router_fused_done) {
                         sg_ready = (w_aux_ptr != nullptr);
                         plan_fused = want_plan;
+                        router_path = "native_256x8_gemv_plan";
                     }
                 }
                 if (!router_fused_done) {
@@ -4079,13 +4155,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
                                              (long long) max_t_ * K, cs, m_plan_err_);
                         plan_fused = true;
+                        router_path = "native_256x8_route_plan";
                     } else {
                         native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                        router_path = "native_256x8_logits";
                     }
-                } else
+                } else {
 #endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                router_path = "native_512x10";
 #ifdef STRATA_Q4_OPT
+                }
+                }
                 }
 #endif
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -4095,17 +4176,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // (route_window_parity).  gfx906: ~3 ms of a ~55 ms verify window on 2x MI50; gfx1201 (R9700, Coder
             // IQ1_M, --spec 4): the routing 3.34 -> 1.39 ms a window, decode +9%.  STRATA_ROUTE_PER_TOKEN=1 or
             // STRATA_ROUTE_WIN=0: the per-token calls.
+            router_path = "moe_route_window";
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
-        } else
-        for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
-            mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
-            if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        } else {
+            router_path = "per_token";
+            for (int t = tb; t < te; ++t) {
+                MoEBuffers mb = ss.moe;
+                mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+                if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            }
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        {
+            const bool router_plan_fused =
+#ifdef STRATA_Q4_OPT
+                plan_fused;
+#else
+                false;
+#endif
+            char rbuf[220];
+            std::snprintf(rbuf, sizeof rbuf,
+                          "router layer: path=%s shape=%ldx%ld batched_native=%ld aux_sg=%ld plan_fused=%ld route_prior=%ld",
+                          router_path, (long) NE, (long) K, (long) router_batched_native, (long) sg_ready,
+                          (long) router_plan_fused, (long) (g_route_prior() > 0.0f));
+            strata::dispatch::note(rbuf);
+        }
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
