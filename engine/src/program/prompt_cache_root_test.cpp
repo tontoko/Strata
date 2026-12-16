@@ -176,30 +176,61 @@ int main() {
         if (!expect_vec(cuts_reread_past_root, {9013, 9200, turn_at, prompt_end}, "prod_cuts_reread_sorted")) return 1;
     }
 
-    // 9. BOS prefix and leading blank/newline tokens before leading system turns
+    // 9. Explicit BOS prefix and optional leading blank/newline tokens before leading system turns
     {
         auto base = make_turns({{kSystem, 13}, {kSystem, 4262}, {kUser, 36}, {kAssistant, 4}});
 
-        // Single BOS prefix before consecutive leading system turns
+        // Explicit BOS prefix is skipped ONLY when configured via PromptCacheRootConfig::bos_token
         std::vector<int64_t> bos_ids = {kBos};
         bos_ids.insert(bos_ids.end(), base.begin(), base.end());
-        if (!expect_eq(prompt_cache_root_boundary(bos_ids, find_last_turn(bos_ids), kTurn, 2048), 4276,
-                       "bos_prefix_multi_system"))
+        if (!expect_eq(prompt_cache_root_boundary(bos_ids, find_last_turn(bos_ids), kTurn, 2048), -1,
+                       "bos_prefix_not_skipped_without_explicit_config"))
+            return 1;
+        PromptCacheRootConfig bos_cfg;
+        bos_cfg.bos_token = kBos;
+        if (!expect_eq(prompt_cache_root_boundary(bos_ids, find_last_turn(bos_ids), kTurn, 2048, bos_cfg), 4276,
+                       "explicit_bos_prefix_multi_system"))
             return 1;
 
-        // Leading blank/newline tokens before consecutive leading system turns
+        // Arbitrary non-BOS prefix token must NEVER be silently skipped (both default and with bos_cfg)
+        constexpr int64_t kNonBosPrefix = 987654;
+        std::vector<int64_t> arb_ids = {kNonBosPrefix};
+        arb_ids.insert(arb_ids.end(), base.begin(), base.end());
+        if (!expect_eq(prompt_cache_root_boundary(arb_ids, find_last_turn(arb_ids), kTurn, 2048), -1,
+                       "arbitrary_non_bos_prefix_not_skipped_default"))
+            return 1;
+        if (!expect_eq(prompt_cache_root_boundary(arb_ids, find_last_turn(arb_ids), kTurn, 2048, bos_cfg), -1,
+                       "arbitrary_non_bos_prefix_not_skipped_with_bos_cfg"))
+            return 1;
+
+        // Leading blank/newline tokens skipped ONLY when explicitly enabled via allow_leading_delims
         std::vector<int64_t> nl_ids = {kNl, kNl2};
         nl_ids.insert(nl_ids.end(), base.begin(), base.end());
-        if (!expect_eq(prompt_cache_root_boundary(nl_ids, find_last_turn(nl_ids), kTurn, 2048), 4277,
-                       "leading_newlines_multi_system"))
+        if (!expect_eq(prompt_cache_root_boundary(nl_ids, find_last_turn(nl_ids), kTurn, 2048), -1,
+                       "leading_newlines_not_skipped_by_default"))
+            return 1;
+        PromptCacheRootConfig nl_cfg;
+        nl_cfg.allow_leading_delims = true;
+        if (!expect_eq(prompt_cache_root_boundary(nl_ids, find_last_turn(nl_ids), kTurn, 2048, nl_cfg), 4277,
+                       "explicit_leading_newlines_multi_system"))
             return 1;
 
-        // BOS before short user turn must NOT advance across user turns
+        // Explicit BOS + allow_leading_delims together
+        std::vector<int64_t> bos_nl_ids = {kBos, kNl};
+        bos_nl_ids.insert(bos_nl_ids.end(), base.begin(), base.end());
+        PromptCacheRootConfig bos_nl_cfg;
+        bos_nl_cfg.bos_token = kBos;
+        bos_nl_cfg.allow_leading_delims = true;
+        if (!expect_eq(prompt_cache_root_boundary(bos_nl_ids, find_last_turn(bos_nl_ids), kTurn, 2048, bos_nl_cfg), 4277,
+                       "explicit_bos_plus_leading_newline_multi_system"))
+            return 1;
+
+        // Explicit BOS before short user turn must NOT advance across user turns
         auto user_base = make_turns({{kUser, 500}, {kUser, 3000}, {kAssistant, 4}});
         std::vector<int64_t> bos_user = {kBos};
         bos_user.insert(bos_user.end(), user_base.begin(), user_base.end());
-        if (!expect_eq(prompt_cache_root_boundary(bos_user, find_last_turn(bos_user), kTurn, 2048), -1,
-                       "bos_prefix_user_not_merged"))
+        if (!expect_eq(prompt_cache_root_boundary(bos_user, find_last_turn(bos_user), kTurn, 2048, bos_cfg), -1,
+                       "explicit_bos_prefix_user_not_merged"))
             return 1;
     }
 

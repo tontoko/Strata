@@ -70,12 +70,12 @@ inline bool q4_router_fast(long long n_expert, long long k) { return q4_opt_loss
 
 /// Independent opt-in native 256x8 router control (STRATA_NATIVE_ROUTER) for gfx1201 (RX) and gfx1151 (Halo)
 /// without enabling q4_opt_lossy() globally:
-///   off / 0 / rt0       : CP5 baseline (default)
-///   mmvf / rt1          : bf16_gemv_fp32_mmvf_multi projection + existing router_top10
-///   topk / rt2          : existing BF16 projection + standard native_router_topk(..., 256, 8, ...)
-///   standard / 1 / rt3  : bf16_gemv_fp32_mmvf_multi + standard native_router_topk(..., 256, 8, ...)
-///   aux / rt4           : bf16_gemv_fp32_mmvf_multi_aux (shared gate fused) + standard native_router_topk
-///   logits / rt5        : bf16_gemv_fp32_mmvf_multi[_aux] + native_router_topk_logits / route_and_plan_256x8
+///   off / 0 / rt0           : CP5 baseline (default)
+///   1 / mmvf / exact / rt1  : 0-ULP exact bf16_gemv_fp32_mmvf_multi projection + existing router_top10
+///   exp_topk / rt2          : [experimental, lossy] existing BF16 projection + standard native_router_topk(..., 256, 8, ...)
+///   exp_standard / rt3      : [experimental, lossy] bf16_gemv_fp32_mmvf_multi + standard native_router_topk(..., 256, 8, ...)
+///   exp_aux / rt4           : [experimental, lossy] bf16_gemv_fp32_mmvf_multi_aux (shared gate fused) + standard native_router_topk
+///   exp_logits / rt5        : [experimental, lossy] bf16_gemv_fp32_mmvf_multi[_aux] + native_router_topk_logits / route_and_plan_256x8
 enum class NativeRouterMode : int {
     kOff = 0,
     kMmvf = 1,
@@ -96,28 +96,34 @@ inline NativeRouterMode native_router_mode() {
         buf[i] = '\0';
         if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 || std::strcmp(buf, "rt0") == 0)
             return NativeRouterMode::kOff;
-        if (std::strcmp(buf, "mmvf") == 0 || std::strcmp(buf, "rt1") == 0)
+        if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "mmvf") == 0 ||
+            std::strcmp(buf, "exact") == 0 || std::strcmp(buf, "rt1") == 0)
             return NativeRouterMode::kMmvf;
-        if (std::strcmp(buf, "topk") == 0 || std::strcmp(buf, "rt2") == 0)
+        if (std::strcmp(buf, "exp_topk") == 0 || std::strcmp(buf, "rt2") == 0)
             return NativeRouterMode::kTopk;
-        if (std::strcmp(buf, "standard") == 0 || std::strcmp(buf, "1") == 0 || std::strcmp(buf, "rt3") == 0)
+        if (std::strcmp(buf, "exp_standard") == 0 || std::strcmp(buf, "rt3") == 0)
             return NativeRouterMode::kStandard;
-        if (std::strcmp(buf, "aux") == 0 || std::strcmp(buf, "rt4") == 0)
+        if (std::strcmp(buf, "exp_aux") == 0 || std::strcmp(buf, "rt4") == 0)
             return NativeRouterMode::kAux;
-        if (std::strcmp(buf, "logits") == 0 || std::strcmp(buf, "rt5") == 0)
+        if (std::strcmp(buf, "exp_logits") == 0 || std::strcmp(buf, "rt5") == 0)
             return NativeRouterMode::kLogits;
         return NativeRouterMode::kOff;
     }();
     return mode;
 }
 
+inline bool native_router_mode_is_experimental(NativeRouterMode m) {
+    return m == NativeRouterMode::kTopk || m == NativeRouterMode::kStandard ||
+           m == NativeRouterMode::kAux || m == NativeRouterMode::kLogits;
+}
+
 inline const char* native_router_mode_name(NativeRouterMode m) {
     switch (m) {
         case NativeRouterMode::kMmvf: return "mmvf";
-        case NativeRouterMode::kTopk: return "topk";
-        case NativeRouterMode::kStandard: return "standard";
-        case NativeRouterMode::kAux: return "aux";
-        case NativeRouterMode::kLogits: return "logits";
+        case NativeRouterMode::kTopk: return "exp_topk";
+        case NativeRouterMode::kStandard: return "exp_standard";
+        case NativeRouterMode::kAux: return "exp_aux";
+        case NativeRouterMode::kLogits: return "exp_logits";
         default: return "off";
     }
 }

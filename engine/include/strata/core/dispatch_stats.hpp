@@ -72,6 +72,31 @@ public:
         if (T < 0 || T > 63) return;
         launches_[T][kind & 3].fetch_add(1, std::memory_order_relaxed);
     }
+    void record_batch_slot_rows(int nrow) {
+        if (!on_ || nrow <= 0) return;
+        int cur = batch_per_slot_t_max_.load(std::memory_order_relaxed);
+        while (nrow > cur && !batch_per_slot_t_max_.compare_exchange_weak(cur, nrow, std::memory_order_relaxed)) {}
+    }
+    int solo_t_max() const {
+        int mx = 0;
+        for (int t = 0; t < 64; ++t) {
+            if (launches_[t][0].load(std::memory_order_relaxed) > 0 ||
+                launches_[t][1].load(std::memory_order_relaxed) > 0) {
+                mx = t;
+            }
+        }
+        return mx;
+    }
+    int batch_per_slot_t_max() const {
+        return batch_per_slot_t_max_.load(std::memory_order_relaxed);
+    }
+    int batch_window_rows_max() const {
+        int mx = 0;
+        for (int t = 0; t < 64; ++t) {
+            if (launches_[t][2].load(std::memory_order_relaxed) > 0) mx = t;
+        }
+        return mx;
+    }
     void graph_capture(int T, int kind) { note_capture_(T, kind); }
 
     std::string json() {
@@ -93,9 +118,11 @@ public:
                 std::snprintf(b, sizeof b, "%s\"T%d/k%d\": %llu", first ? "" : ", ", t, k, (unsigned long long) n);
                 o += b; first = false;
             }
-        char wm[128];
-        std::snprintf(wm, sizeof wm, "},\n \"solo_t_max\": %d,\n \"batch_window_rows_max\": %d,\n \"counts\": [\n",
-                      solo_t_max, batch_window_rows_max);
+        const int batch_per_slot_t_max = batch_per_slot_t_max_.load(std::memory_order_relaxed);
+        char wm[192];
+        std::snprintf(wm, sizeof wm,
+                      "},\n \"solo_t_max\": %d,\n \"batch_per_slot_t_max\": %d,\n \"batch_window_rows_max\": %d,\n \"counts\": [\n",
+                      solo_t_max, batch_per_slot_t_max, batch_window_rows_max);
         o += wm;
         first = true;
         for (const auto& kv : map_) {
@@ -126,6 +153,7 @@ private:
         const char* e = std::getenv("STRATA_DISPATCH_STATS");
         on_ = e == nullptr || e[0] != '0';
         for (auto& r : launches_) for (auto& c : r) c.store(0);
+        batch_per_slot_t_max_.store(0);
         if (on_) std::atexit([] { Stats::get().write_report(); });
     }
     void note_capture_(int T, int kind) { note(("capture T" + std::to_string(T) + "/k" + std::to_string(kind)).c_str()); }
@@ -135,6 +163,7 @@ private:
     std::unordered_map<std::string, uint16_t> intern_;
     std::vector<std::string> names_;
     std::atomic<uint64_t> launches_[64][4];
+    std::atomic<int> batch_per_slot_t_max_{0};
 };
 
 // RAII: while alive, this thread's counts go to the bin of a T-token graph of the given kind
@@ -152,6 +181,7 @@ inline void kernel(Cat cat, int variant, int type, int n_in, int n_out, int ncol
     k.n_in = (uint32_t) n_in; k.n_out = (uint32_t) n_out; k.scope = Stats::scope();
     s.count(k);
 }
+inline void batch_slot_rows(int nrow) { Stats::get().record_batch_slot_rows(nrow); }
 inline void note(const char* text) { Stats::get().note(text); }
 inline void notef(const char* fmt, long a = 0, long b = 0, long c = 0) {
     Stats& s = Stats::get();
