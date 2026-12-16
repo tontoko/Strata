@@ -1360,7 +1360,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
 #ifdef STRATA_Q4_OPT
-    if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
+    const bool aux_allow = strata::core::q4_opt_enabled() || strata::core::native_router_aux_enabled();
+    if (aux_allow && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
@@ -1398,7 +1399,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 #ifdef STRATA_Q4_OPT
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-        strata::core::r9700_q4_active() ? 16 : 8;
+        (strata::core::r9700_q4_active() || strata::core::native_router_aux_enabled()) ? 16 : 8;
 #else
         8;
 #endif
@@ -1460,7 +1461,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
-    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
+    if (aux_allow && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux

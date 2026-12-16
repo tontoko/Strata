@@ -429,8 +429,18 @@ if (native_router_enabled() && g.n_expert == 512 && k == 10) {
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router takes the native kernel too
-else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) {
+else if (native_router_enabled() && g.n_expert == 256 && k == 8 &&
+         (strata::core::native_router_mode() == strata::core::NativeRouterMode::kLogits ||
+          (strata::core::native_router_mode() == strata::core::NativeRouterMode::kOff &&
+           strata::core::q4_router_fast(g.n_expert, k)))) {
     try { native_router_topk_logits(b.logits, b.ids, b.weights, 1, stream); }
+    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+}
+else if (native_router_enabled() && g.n_expert == 256 && k == 8 &&
+         (strata::core::native_router_mode() == strata::core::NativeRouterMode::kTopk ||
+          strata::core::native_router_mode() == strata::core::NativeRouterMode::kStandard ||
+          strata::core::native_router_mode() == strata::core::NativeRouterMode::kAux)) {
+    try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 }
 #endif
@@ -459,7 +469,10 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     using namespace strata::kernels;
     const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
 #ifdef STRATA_Q4_OPT
-                         !(native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) &&
+                         !(native_router_enabled() &&
+                           (strata::core::q4_router_fast(g.n_expert, k) ||
+                            (g.n_expert == 256 && k == 8 &&
+                             strata::core::native_router_mode() != strata::core::NativeRouterMode::kOff))) &&
 #endif
                          !std::getenv("STRATA_ROUTE_PER_TOKEN");
     if (!batched || n == 1) {

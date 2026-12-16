@@ -12,7 +12,9 @@
 
 #include "strata/core/q4_arch_switch.hpp"
 
+#include <cctype>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/core/rdna23_opt.hpp"
@@ -65,5 +67,68 @@ inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q
 /// the 256 experts / top-8 router shape of Qwen4-35B-A3B (the fused router and plan kernels exist for this shape only).  The router on the logits
 /// picks the same experts as router_top10 but its weights are within fp32 rounding of it: a lossy part.
 inline bool q4_router_fast(long long n_expert, long long k) { return q4_opt_lossy() && n_expert == 256 && k == 8; }
+
+/// Independent opt-in native 256x8 router control (STRATA_NATIVE_ROUTER) for gfx1201 (RX) and gfx1151 (Halo)
+/// without enabling q4_opt_lossy() globally:
+///   off / 0 / rt0       : CP5 baseline (default)
+///   mmvf / rt1          : bf16_gemv_fp32_mmvf_multi projection + existing router_top10
+///   topk / rt2          : existing BF16 projection + standard native_router_topk(..., 256, 8, ...)
+///   standard / 1 / rt3  : bf16_gemv_fp32_mmvf_multi + standard native_router_topk(..., 256, 8, ...)
+///   aux / rt4           : bf16_gemv_fp32_mmvf_multi_aux (shared gate fused) + standard native_router_topk
+///   logits / rt5        : bf16_gemv_fp32_mmvf_multi[_aux] + native_router_topk_logits / route_and_plan_256x8
+enum class NativeRouterMode : int {
+    kOff = 0,
+    kMmvf = 1,
+    kTopk = 2,
+    kStandard = 3,
+    kAux = 4,
+    kLogits = 5,
+};
+
+inline NativeRouterMode native_router_mode() {
+    static const NativeRouterMode mode = []() -> NativeRouterMode {
+        const char* v = std::getenv("STRATA_NATIVE_ROUTER");
+        if (v == nullptr || v[0] == '\0') return NativeRouterMode::kOff;
+        char buf[32];
+        size_t i = 0;
+        for (; v[i] != '\0' && i + 1 < sizeof(buf); ++i)
+            buf[i] = (char) std::tolower((unsigned char) v[i]);
+        buf[i] = '\0';
+        if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "off") == 0 || std::strcmp(buf, "rt0") == 0)
+            return NativeRouterMode::kOff;
+        if (std::strcmp(buf, "mmvf") == 0 || std::strcmp(buf, "rt1") == 0)
+            return NativeRouterMode::kMmvf;
+        if (std::strcmp(buf, "topk") == 0 || std::strcmp(buf, "rt2") == 0)
+            return NativeRouterMode::kTopk;
+        if (std::strcmp(buf, "standard") == 0 || std::strcmp(buf, "1") == 0 || std::strcmp(buf, "rt3") == 0)
+            return NativeRouterMode::kStandard;
+        if (std::strcmp(buf, "aux") == 0 || std::strcmp(buf, "rt4") == 0)
+            return NativeRouterMode::kAux;
+        if (std::strcmp(buf, "logits") == 0 || std::strcmp(buf, "rt5") == 0)
+            return NativeRouterMode::kLogits;
+        return NativeRouterMode::kOff;
+    }();
+    return mode;
+}
+
+inline const char* native_router_mode_name(NativeRouterMode m) {
+    switch (m) {
+        case NativeRouterMode::kMmvf: return "mmvf";
+        case NativeRouterMode::kTopk: return "topk";
+        case NativeRouterMode::kStandard: return "standard";
+        case NativeRouterMode::kAux: return "aux";
+        case NativeRouterMode::kLogits: return "logits";
+        default: return "off";
+    }
+}
+
+inline bool native_router_aux_enabled() {
+    const NativeRouterMode m = native_router_mode();
+    return m == NativeRouterMode::kAux || m == NativeRouterMode::kLogits;
+}
+
+inline bool native_router_logits_enabled() {
+    return native_router_mode() == NativeRouterMode::kLogits;
+}
 
 }  // namespace strata::core
