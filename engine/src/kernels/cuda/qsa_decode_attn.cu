@@ -63,6 +63,8 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
         out[2 * j + 1] = f.y;
     }
 }
+// ALLOW_FP8=false compiles out the E4M3 branch for non-FP8 launches (eliminates VGPR spilling in LANE_CELL).
+template <bool ALLOW_FP8 = true>
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
     const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
@@ -70,14 +72,24 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
 #if defined(STRATA_KV_FP8)
-    if (qsa_pools_fp8(p)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp); uniform per launch
+    if constexpr (ALLOW_FP8) {
+        if (qsa_pools_fp8(p)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp); uniform per launch
 #pragma unroll
-        for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
-        return;
+            for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
+            return;
+        }
     }
 #endif
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
+}
+template <bool ALLOW_FP8 = true>
+__device__ __forceinline__ float q8_code(const QsaAttnPools& p, int8_t c) {
+#if defined(STRATA_KV_FP8)
+    if constexpr (ALLOW_FP8) return qsa_pools_fp8(p) ? kv_fp8_to_f32((uint8_t) c) : (float) c;
+#endif
+    (void) p;
+    return (float) c;
 }
 // One int8-layout code as a float (before the scale): an INT8 code, or an E4M3 byte under --kv fp8 (builds without STRATA_KV_FP8: the plain cast)
 #if defined(STRATA_KV_FP8)
@@ -101,15 +113,15 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
-template <int KV_MODE>
+template <int KV_MODE, bool ALLOW_FP8 = true>
 __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
+    else if constexpr (KV_MODE == 1) load8_q8<ALLOW_FP8>(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4(p, value, row, d0, out);
-        else load8_q8(p, value, row, d0, out);
+        else load8_q8<ALLOW_FP8>(p, value, row, d0, out);
     } else load8_q4(p, value, row, d0, out);
 }
 
@@ -187,7 +199,7 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12>
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool ALLOW_FP8 = true>
 __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT_SM90 q, QsaAttnPools p,
                                                 const int32_t* STRATA_PDL_RESTRICT_SM90 ids, const int32_t* STRATA_PDL_RESTRICT_SM90 step,
                                                 int n_kv_heads, int page_size, float scale,
@@ -252,7 +264,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+                load8<KV_MODE, ALLOW_FP8>(p, false, srow[c], l * 8, k8);
 #pragma unroll
                 for (int j = 0; j < HPT; ++j) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
@@ -280,7 +292,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         }
         if constexpr (REDUCE12) {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE, ALLOW_FP8>(p, false, srow[c], lane * 8, k8);
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -298,7 +310,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE, ALLOW_FP8>(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
@@ -335,7 +347,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = Q8_CODE(p, p.v_q[srow[c] * HD + t]) * sc;
+            v = q8_code<ALLOW_FP8>(p, p.v_q[srow[c] * HD + t]) * sc;
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -354,16 +366,16 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool ALLOW_FP8 = true>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* q, QsaAttnPools p,
                                                              const int32_t* ids,
                                                              const int32_t* step, int n_kv_heads,
                                                              int page_size, float scale, float* part_acc,
                                                              float* part_m, float* part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
-                                                                 part_acc, part_m, part_l, n_chunks, cap,
-                                                                 scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, ALLOW_FP8>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                                            part_acc, part_m, part_l, n_chunks, cap,
+                                                                            scratch_stride);
 }
 
 constexpr int kLegacyAttnSlots = 8;
@@ -397,7 +409,7 @@ __device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& 
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
-template <int KV_MODE, bool LANE_CELL>
+template <int KV_MODE, bool LANE_CELL, bool ALLOW_FP8 = true>
 __global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* q, QsaAttnLegacySlots ps,
                                                                    const int32_t* ids,
                                                                    const int32_t* step, int n_kv_heads,
@@ -406,8 +418,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots_kernel(const float* 
                                                                    float* part_m,
                                                                    float* part_l, int n_chunks, int cap,
                                                                    long long scratch_stride) {
-    attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
-                                                      part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false, ALLOW_FP8>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                                 part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 // CUDA graph captures the compact descriptor by value, not a borrowed host pointer.
@@ -416,8 +428,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_kernel(const float
         const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
         float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
     const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
-    attn_chunk_body<KV_MODE, LANE_CELL, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
-                                                     part_acc, part_m, part_l, n_chunks, cap, stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, false, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                             part_acc, part_m, part_l, n_chunks, cap, stride);
 }
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -2333,8 +2345,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif
-    // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
-    const bool lane_cell = kernel < 0 && lane_cell_attn();
+    // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions).
+    // FP8 pools stay on warp scoring (36 VGPRs, 0 spills, bit-identical) because unrolled E4M3 decode in LANE_CELL spills heavily.
+    const bool lane_cell = kernel < 0 && lane_cell_attn() && !qsa_pools_fp8(pools);
 #if defined(STRATA_HIP_GFX906)
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
@@ -2349,7 +2362,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
-#define STRATA_ATTN_LC(M) launch_pdl(attn_chunk_kernel<M, true>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#define STRATA_ATTN_LC(M) launch_pdl(attn_chunk_kernel<M, true, false, false, false>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
         if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
@@ -2613,14 +2626,15 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         return true;
     }
     const int kv_mode = attn_kv_mode(pools.p[0]);
+    const bool fp8_slot = qsa_pools_fp8(pools.p[0]);
     for (int64_t z = 0; z < n_q; ++z) {
         if (!pools.p[z].page_table) {
             std::fprintf(stderr, "qsa_decode_attn_slots: missing page table\n");
             std::exit(1);
         }
-        if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
+        if (attn_kv_mode(pools.p[z]) != kv_mode || qsa_pools_fp8(pools.p[z]) != fp8_slot) return false;
     }
-    const bool lane_cell = lane_cell_attn();
+    const bool lane_cell = lane_cell_attn() && !fp8_slot;
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
     if (!lane_cell && pre75_attn()) {
@@ -2673,7 +2687,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     } else
 #endif
     {
-#define STRATA_ATTN_SLOTS(M, LC) do { if (use64) launch_pdl(attn_chunk_slots64_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
+#define STRATA_ATTN_SLOTS(M, LC, F) do { if (use64) launch_pdl(attn_chunk_slots64_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_kernel<M, LC, F>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         static const bool r97_slots_wmma = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_SLOTS_WMMA", false);
         static const int r97_slots_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_SLOTS_SPLITS", 0);
@@ -2708,15 +2722,15 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         } else
 #endif
         if (lane_cell) {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
-            else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
-            else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
-            else STRATA_ATTN_SLOTS(0, true);
+            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true, false);
+            else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true, false);
+            else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true, false);
+            else STRATA_ATTN_SLOTS(0, true, false);
         } else {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
-            else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
-            else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
-            else STRATA_ATTN_SLOTS(0, false);
+            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false, true);
+            else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false, true);
+            else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false, true);
+            else STRATA_ATTN_SLOTS(0, false, true);
         }
 #undef STRATA_ATTN_SLOTS
     }
