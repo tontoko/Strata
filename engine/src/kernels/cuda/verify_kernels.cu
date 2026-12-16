@@ -4895,6 +4895,7 @@ void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
+    if (strata::core::native_router_logits_enabled()) return true;
     return strata::core::r9700_q4_active() &&
            strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
 #else
@@ -4912,7 +4913,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else {
         static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
-        if (vsort_mode > 0 && n_tok <= 64) {
+        if (strata::core::r9700_q4_active() && vsort_mode > 0 && n_tok <= 64) {
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, vsort_mode);
         } else {
