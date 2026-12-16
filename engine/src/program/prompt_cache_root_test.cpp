@@ -11,18 +11,22 @@ namespace {
 constexpr int64_t kTurn = strata::program::kDefaultChatTurnToken;
 constexpr int64_t kSystem = strata::program::kDefaultSystemRoleToken;
 constexpr int64_t kDeveloper = strata::program::kDefaultDeveloperRoleToken;
+constexpr int64_t kNl = strata::program::kDefaultRoleDelimToken;
+constexpr int64_t kNl2 = strata::program::kDefaultRoleDoubleDelimToken;
 constexpr int64_t kUser = 846;
 constexpr int64_t kAssistant = 74455;
+constexpr int64_t kBos = 151643;
 constexpr int64_t kBody = 7;
 
 std::vector<int64_t> make_turns(const std::vector<std::pair<int64_t, int64_t>>& role_and_len,
-                                int64_t turn_tok = kTurn) {
+                                int64_t turn_tok = kTurn, int64_t delim_tok = kNl) {
     std::vector<int64_t> ids;
     for (const auto& [role, len] : role_and_len) {
         const std::size_t start = ids.size();
         ids.resize(start + std::size_t(len), kBody);
         ids[start] = turn_tok;
         if (len >= 2) ids[start + 1] = role;
+        if (len >= 3 && delim_tok >= 0) ids[start + 2] = delim_tok;
     }
     return ids;
 }
@@ -37,6 +41,8 @@ int64_t find_last_turn(const std::vector<int64_t>& ids, int64_t turn_tok = kTurn
 }  // namespace
 
 int main() {
+    using strata::program::PromptCacheRootConfig;
+    using strata::program::build_prompt_checkpoint_cuts;
     using strata::program::message_checkpoint_boundary;
     using strata::program::prompt_cache_root_boundary;
 
@@ -46,6 +52,16 @@ int main() {
         if (actual != expected) {
             std::fprintf(stderr, "FAIL %s: got %lld, expected %lld\n", label, (long long) actual,
                          (long long) expected);
+            return false;
+        }
+        return true;
+    };
+    auto expect_vec = [&](const std::vector<int64_t>& actual, const std::vector<int64_t>& expected,
+                          const char* label) -> bool {
+        ++checks;
+        if (actual != expected) {
+            std::fprintf(stderr, "FAIL %s: vector mismatch (got size %zu, expected %zu)\n", label,
+                         actual.size(), expected.size());
             return false;
         }
         return true;
@@ -68,9 +84,10 @@ int main() {
             return 1;
     }
 
-    // 3. Multiple consecutive leading system/developer turns (arbitrary lengths, never hardcoded 13)
+    // 3. Multiple consecutive leading system/developer turns (including \n\n delimiter)
     {
         auto ids = make_turns({{kSystem, 27}, {kSystem, 900}, {kDeveloper, 1500}, {kUser, 80}, {kAssistant, 4}});
+        ids[27 + 900 + 2] = kNl2;
         const int64_t last_turn = find_last_turn(ids);
         if (!expect_eq(prompt_cache_root_boundary(ids, last_turn, kTurn, 2048), 2427, "three_leading_system_turns"))
             return 1;
@@ -130,40 +147,127 @@ int main() {
         }
     }
 
-    // 8. req_ckpt = 0 still uses last_turn to find root_at, and cuts ordering with message_at + pin_at stays sorted
+    // 8. Production build_prompt_checkpoint_cuts tests (replaces synthetic test-local sorting)
     {
         auto ids = make_turns({{kSystem, 13}, {kSystem, 9000}, {kUser, 400}, {kAssistant, 4}});
         const int64_t last_turn = find_last_turn(ids);
-        const int64_t root_at_ckpt0 = prompt_cache_root_boundary(ids, last_turn, kTurn, 2048);
-        if (!expect_eq(root_at_ckpt0, 9013, "req_ckpt0_still_finds_root")) return 1;
+        const int64_t root_at = prompt_cache_root_boundary(ids, last_turn, kTurn, 2048);
+        if (!expect_eq(root_at, 9013, "req_ckpt0_still_finds_root")) return 1;
 
         const int64_t turn_at = last_turn;
         const int64_t message_at = message_checkpoint_boundary(ids, 0, turn_at, kTurn, 8192, 16384);
         if (!expect_eq(message_at, 9013, "message_boundary_coexists")) return 1;
-        if (!expect_eq(root_at_ckpt0 <= message_at ? 1 : 0, 1, "cuts_order_root_le_message")) return 1;
 
-        std::vector<int64_t> cuts = {0, root_at_ckpt0, message_at, turn_at, int64_t(ids.size()) - 1};
-        if (!expect_eq(std::is_sorted(cuts.begin(), cuts.end()) ? 1 : 0, 1, "cuts_sorted_without_pin")) return 1;
-        cuts.push_back(5000);
-        std::sort(cuts.begin(), cuts.end());
-        if (!expect_eq(std::is_sorted(cuts.begin(), cuts.end()) ? 1 : 0, 1, "cuts_sorted_with_pin")) return 1;
+        const int64_t prompt_end = int64_t(ids.size()) - 1;
+        // Deduplicates root_at == message_at, drops -1s, strictly sorted ascending ending at prompt_end
+        const auto cuts_no_pin = build_prompt_checkpoint_cuts(0, root_at, message_at, turn_at, -1, prompt_end);
+        if (!expect_vec(cuts_no_pin, {0, 9013, turn_at, prompt_end}, "prod_cuts_no_pin")) return 1;
+
+        // Inserts pin_at in sorted order even when pin_at < root_at
+        const auto cuts_with_pin = build_prompt_checkpoint_cuts(0, root_at, message_at, turn_at, 5000, prompt_end);
+        if (!expect_vec(cuts_with_pin, {0, 5000, 9013, turn_at, prompt_end}, "prod_cuts_with_pin")) return 1;
+
+        // req_ckpt = 0 (turn_at = -1) still keeps root_at and prompt_end in order
+        const auto cuts_ckpt0 = build_prompt_checkpoint_cuts(0, root_at, -1, -1, -1, prompt_end);
+        if (!expect_vec(cuts_ckpt0, {0, 9013, prompt_end}, "prod_cuts_ckpt0")) return 1;
+
+        // Out-of-order reread_to > root_at is still strictly sorted (never relies on pin_at >= 0 to sort!)
+        const auto cuts_reread_past_root = build_prompt_checkpoint_cuts(9200, root_at, -1, turn_at, -1, prompt_end);
+        if (!expect_vec(cuts_reread_past_root, {9013, 9200, turn_at, prompt_end}, "prod_cuts_reread_sorted")) return 1;
     }
 
-    // 9. Unknown role / custom tokenizer preserves existing behavior; explicit system_role_token unlocks multi-system
+    // 9. BOS prefix and leading blank/newline tokens before leading system turns
+    {
+        auto base = make_turns({{kSystem, 13}, {kSystem, 4262}, {kUser, 36}, {kAssistant, 4}});
+
+        // Single BOS prefix before consecutive leading system turns
+        std::vector<int64_t> bos_ids = {kBos};
+        bos_ids.insert(bos_ids.end(), base.begin(), base.end());
+        if (!expect_eq(prompt_cache_root_boundary(bos_ids, find_last_turn(bos_ids), kTurn, 2048), 4276,
+                       "bos_prefix_multi_system"))
+            return 1;
+
+        // Leading blank/newline tokens before consecutive leading system turns
+        std::vector<int64_t> nl_ids = {kNl, kNl2};
+        nl_ids.insert(nl_ids.end(), base.begin(), base.end());
+        if (!expect_eq(prompt_cache_root_boundary(nl_ids, find_last_turn(nl_ids), kTurn, 2048), 4277,
+                       "leading_newlines_multi_system"))
+            return 1;
+
+        // BOS before short user turn must NOT advance across user turns
+        auto user_base = make_turns({{kUser, 500}, {kUser, 3000}, {kAssistant, 4}});
+        std::vector<int64_t> bos_user = {kBos};
+        bos_user.insert(bos_user.end(), user_base.begin(), user_base.end());
+        if (!expect_eq(prompt_cache_root_boundary(bos_user, find_last_turn(bos_user), kTurn, 2048), -1,
+                       "bos_prefix_user_not_merged"))
+            return 1;
+    }
+
+    // 10. In-body special turn token and missing role-header delimiter protection
+    {
+        // In-body <|im_start|> followed by system WITHOUT \n delimiter at pos 500 (< 2048):
+        // must NOT treat it as a valid system header and advance blindly; conservatively stops -> -1.
+        auto ids = make_turns({{kSystem, 13}, {kSystem, 4262}, {kUser, 36}, {kAssistant, 4}});
+        ids[500] = kTurn;
+        ids[501] = kSystem;
+        ids[502] = kBody;  // missing \n delimiter
+        if (!expect_eq(prompt_cache_root_boundary(ids, find_last_turn(ids), kTurn, 2048), -1,
+                       "in_body_turn_system_without_delim_under_threshold"))
+            return 1;
+
+        // In-body <|im_start|> followed by arbitrary body token at pos 2600 (>= 2048):
+        // conservatively checkpoints at 2600 (strictly inside shared system prompt, never past user turn).
+        auto ids2 = make_turns({{kSystem, 13}, {kSystem, 4262}, {kUser, 36}, {kAssistant, 4}});
+        ids2[2600] = kTurn;
+        ids2[2601] = kBody;
+        if (!expect_eq(prompt_cache_root_boundary(ids2, find_last_turn(ids2), kTurn, 2048), 2600,
+                       "in_body_turn_ge_threshold_conservative"))
+            return 1;
+
+        // Opening turn missing \n delimiter is NOT treated as a leading system header -> falls back to first boundary
+        auto no_delim = make_turns({{kSystem, 13}, {kSystem, 4262}, {kUser, 36}, {kAssistant, 4}}, kTurn, -1);
+        if (!expect_eq(prompt_cache_root_boundary(no_delim, find_last_turn(no_delim), kTurn, 2048), -1,
+                       "missing_header_delim_not_merged"))
+            return 1;
+    }
+
+    // 11. Decoupling from --tail-role-token & custom tokenizer config (supports both system & developer independently)
     {
         constexpr int64_t kCustomTurn = 50000;
         constexpr int64_t kCustomSys = 777;
+        constexpr int64_t kCustomDev = 778;
+        constexpr int64_t kCustomTailEffort = 999;  // completely distinct tail_role_token!
         constexpr int64_t kCustomUser = 888;
-        auto custom_ids = make_turns({{kCustomSys, 20}, {kCustomSys, 3000}, {kCustomUser, 40}, {kCustomUser, 4}},
-                                     kCustomTurn);
-        const int64_t last_turn = find_last_turn(custom_ids, kCustomTurn);
-        // Without system_role_token, unknown tokenizer falls back to first boundary (20 < 2048 -> -1)
+        constexpr int64_t kCustomDelim = 10;
+
+        auto custom_ids = make_turns(
+            {{kCustomSys, 20}, {kCustomDev, 3000}, {kCustomUser, 40}, {kCustomTailEffort, 12}, {kCustomUser, 4}},
+            kCustomTurn, kCustomDelim);
+        // Simulate tail_role_token moving last_turn before the trailing effort turn (independent of root_role_tokens)
+        const int64_t last_turn = 20 + 3000 + 40;
+
+        // Without custom config, unknown tokenizer falls back to first boundary (20 < 2048 -> -1)
         if (!expect_eq(prompt_cache_root_boundary(custom_ids, last_turn, kCustomTurn, 2048), -1,
                        "custom_tokenizer_unknown_role_fallback"))
             return 1;
-        // With explicit system_role_token (e.g., --tail-role-token), consecutive custom system turns advance
-        if (!expect_eq(prompt_cache_root_boundary(custom_ids, last_turn, kCustomTurn, 2048, kCustomSys), 3020,
-                       "custom_tokenizer_explicit_system_role"))
+
+        // With dedicated leading_role_tokens {kCustomSys, kCustomDev} (distinct from kCustomTailEffort!)
+        PromptCacheRootConfig cfg;
+        cfg.leading_role_tokens = {kCustomSys, kCustomDev};
+        cfg.role_delim_tokens = {kCustomDelim};
+        if (!expect_eq(prompt_cache_root_boundary(custom_ids, last_turn, kCustomTurn, 2048, cfg), 3020,
+                       "custom_tokenizer_dedicated_root_roles_decoupled_from_tail"))
+            return 1;
+
+        // Custom tokenizer with check_role_delim = false works without a delimiter token
+        auto custom_nodelim = make_turns({{kCustomSys, 20}, {kCustomDev, 3000}, {kCustomUser, 40}, {kCustomUser, 4}},
+                                         kCustomTurn, -1);
+        PromptCacheRootConfig cfg_nodelim;
+        cfg_nodelim.leading_role_tokens = {kCustomSys, kCustomDev};
+        cfg_nodelim.check_role_delim = false;
+        if (!expect_eq(prompt_cache_root_boundary(custom_nodelim, find_last_turn(custom_nodelim, kCustomTurn),
+                                                  kCustomTurn, 2048, cfg_nodelim),
+                       3020, "custom_tokenizer_no_delim_option"))
             return 1;
 
         // Unknown role on default turn token preserves existing single-boundary behavior
@@ -177,7 +281,7 @@ int main() {
             return 1;
     }
 
-    // 10. System-only prompt up to last_turn (no user turn before assistant) & degenerate inputs
+    // 12. System-only prompt up to last_turn (no user turn before assistant) & degenerate inputs
     {
         auto sys_only = make_turns({{kSystem, 13}, {kSystem, 4262}, {kAssistant, 4}});
         if (!expect_eq(prompt_cache_root_boundary(sys_only, find_last_turn(sys_only), kTurn, 2048), -1,

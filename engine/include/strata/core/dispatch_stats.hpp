@@ -76,17 +76,27 @@ public:
 
     std::string json() {
         std::lock_guard<std::mutex> lk(m_);
+        int solo_t_max = 0;
+        int batch_window_rows_max = 0;
         std::string o = "{\n \"launches\": {";
         bool first = true;
         for (int t = 0; t < 64; ++t)
             for (int k = 0; k < 4; ++k) {
                 const uint64_t n = launches_[t][k].load();
                 if (n == 0) continue;
+                if (k == 2) {
+                    if (t > batch_window_rows_max) batch_window_rows_max = t;
+                } else if (k == 0 || k == 1) {
+                    if (t > solo_t_max) solo_t_max = t;
+                }
                 char b[96];
                 std::snprintf(b, sizeof b, "%s\"T%d/k%d\": %llu", first ? "" : ", ", t, k, (unsigned long long) n);
                 o += b; first = false;
             }
-        o += "},\n \"counts\": [\n";
+        char wm[128];
+        std::snprintf(wm, sizeof wm, "},\n \"solo_t_max\": %d,\n \"batch_window_rows_max\": %d,\n \"counts\": [\n",
+                      solo_t_max, batch_window_rows_max);
+        o += wm;
         first = true;
         for (const auto& kv : map_) {
             const Key& k = kv.first;

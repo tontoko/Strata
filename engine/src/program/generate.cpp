@@ -1383,6 +1383,9 @@ struct Options {
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
     /// -1 = off (the checkpoint at the last <|im_start|>, as before).
     int64_t tail_role_token = -1;
+    /// --serve: leading system/developer role token IDs for --prompt-cache-root (independent of --tail-role-token).
+    /// Empty uses Qwen4 defaults {8678, 33259} when --turn-token is 248045.
+    std::vector<int64_t> root_role_tokens;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
@@ -4605,6 +4608,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
+        else if (a == "--root-role-token") o.root_role_tokens.push_back(std::atoll(next("--root-role-token")));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
         else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
@@ -20363,9 +20367,11 @@ int main(int argc, char** argv) {
         };
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
+        double bt_commit_sync = 0, bt_emit_host = 0, bt_emit_df2_launch = 0, bt_emit_df2_finish = 0, bt_emit_df2_defer = 0, bt_emit_mtp = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
-        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0, bt_proposed = 0;   // bt_accepted/bt_proposed: --batch-mtp proposals
+        int bt_solo_t_max = 0, bt_batch_rows_max = 0, bt_active_slots_max = 0;
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -21819,11 +21825,13 @@ int main(int argc, char** argv) {
             }();
             const bool need_prefix_commit = any_multi_row || metal_spec_batch || (batch_mtp && !kqp_ring_batch_mtp);
             const bool async_commit_active = need_prefix_commit && batch_async_commit;
+            const Clock::time_point wc0 = Clock::now();
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
                                       : (need_prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
+            const Clock::time_point wc1 = Clock::now();
             struct BatchCommitGuard {
                 strata::core::Verifier& v;
                 bool pending;
@@ -21841,10 +21849,14 @@ int main(int argc, char** argv) {
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
             bt_commit += msd(w1, w2);
+            bt_commit_sync += msd(wc0, wc1);
             ++bt_windows;
             ++co_windows;
             int64_t step_off = 0, step_acc = 0;
+            bt_batch_rows_max = std::max(bt_batch_rows_max, S);
+            bt_active_slots_max = std::max(bt_active_slots_max, A);
             for (int a = 0; a < A; ++a) {
+                bt_solo_t_max = std::max(bt_solo_t_max, nrow[a]);
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 if (nrow[a] > 1) {
@@ -21852,7 +21864,9 @@ int main(int argc, char** argv) {
                     step_acc += keep[active[a]] - 1;
                 }
                 if (batch_mtp || metal_spec_batch) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
-                    bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
+                    const int prop = std::max(0, nrow[a] - 1);
+                    bt_proposed += prop;
+                    bs[(size_t) active[a]].drafts_off += prop;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
             }
@@ -21883,6 +21897,7 @@ int main(int argc, char** argv) {
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
             std::vector<int> shared_kv_pending_release;
             for (int t = 0; t < A; ++t) {
+                const Clock::time_point te_h0 = Clock::now();
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
@@ -21900,6 +21915,7 @@ int main(int argc, char** argv) {
                     if (slot_gdn_elastic && !in_prompt_read) shrink_slot_gdn(b);
                     shared_kv_pending_release.push_back(b);
                     nan_flush = true;
+                    bt_emit_host += msd(te_h0, Clock::now());
                     continue;
                 }
                 if (batch_sfx_on && b < 64) {
@@ -21946,6 +21962,7 @@ int main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
+                bt_emit_host += msd(te_h0, Clock::now());
 #if defined(STRATA_HAVE_DFLASH2)
                 auto* dp_tap = batch_df2 ? df2_for_slot(b) : nullptr;
                 if (batch_df2 && sl.active && (dp_tap == nullptr || !strata::program::batch_groups::df2_collect_taps(
@@ -21953,6 +21970,7 @@ int main(int argc, char** argv) {
                     if (dp_tap == nullptr) sl.df2_skipped = true;
                     sl.draft_ready = false;
                 } else if (batch_df2 && sl.active) {
+                    const Clock::time_point te_d0 = Clock::now();
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
                     strata::core::Dflash2Drafter& d = *dp_tap;
@@ -21981,6 +21999,7 @@ int main(int argc, char** argv) {
                         }
                         df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
                         (void) dd; (void) pp;
+                        bt_emit_df2_launch += msd(te_d0, Clock::now());
                     } else {
                         // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
                         const int64_t p0 = pos[first[t]];
@@ -22007,10 +22026,12 @@ int main(int argc, char** argv) {
                             }
                         }
                         sl.draft_ready = false;
+                        bt_emit_df2_defer += msd(te_d0, Clock::now());
                     }
                 }
 #endif
                 if (batch_mtp && !batch_df2 && sl.active) {
+                    const Clock::time_point te_m0 = Clock::now();
                     if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b], nrow[t]});
                     } else {
@@ -22030,27 +22051,35 @@ int main(int argc, char** argv) {
                         }
                         sl.draft_ready = true;
                     }
+                    bt_emit_mtp += msd(te_m0, Clock::now());
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
-            for (const int b : df2_launched) {
-                int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                float pp[strata::core::Dflash2Drafter::kDrafts];
-                BSlot& sl = bs[(size_t) b];
-                auto* dp = df2_for_slot(b);
-                if (dp == nullptr) continue;
-                if (!dp->draft_finish(dd, pp, err)) {
-                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                    return false;
+            if (!df2_launched.empty()) {
+                const Clock::time_point te_f0 = Clock::now();
+                for (const int b : df2_launched) {
+                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                    float pp[strata::core::Dflash2Drafter::kDrafts];
+                    BSlot& sl = bs[(size_t) b];
+                    auto* dp = df2_for_slot(b);
+                    if (dp == nullptr) continue;
+                    if (!dp->draft_finish(dd, pp, err)) {
+                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                    for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                    sl.draft_ready = true;
                 }
-                for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                sl.draft_ready = true;
+                bt_emit_df2_finish += msd(te_f0, Clock::now());
             }
 #endif
             if (try_fused_mtp) {
+                const Clock::time_point te_fl0 = Clock::now();
                 // Flush BT/BDONE tokens immediately so clients receive them before MTP drafting finishes.
                 std::fflush(stdout);
+                bt_emit_host += msd(te_fl0, Clock::now());
                 if (!pending_mtp.empty()) {
+                    const Clock::time_point te_fm0 = Clock::now();
                     int next_active = 0;
                     for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active) ++next_active;
                     const int next_extra = kqp_ring_batch_mtp ? kqp_snap_extra(next_active) : 1;
@@ -22140,9 +22169,12 @@ int main(int argc, char** argv) {
                             if (!run_full_for_graph && slot_mtp[(size_t) h.b]) slot_mtp[(size_t) h.b]->set_cell_floor(sl.p);
                         }
                     }
+                    bt_emit_mtp += msd(te_fm0, Clock::now());
                 }
             } else {
+                const Clock::time_point te_fl0 = Clock::now();
                 std::fflush(stdout);
+                bt_emit_host += msd(te_fl0, Clock::now());
 #if defined(STRATA_GPU_METAL)
                 if (metal_spec_batch) {
                     int m_nact = 0;
@@ -22206,7 +22238,9 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
-                bt_commit += msd(w3, Clock::now());
+                const double cw_ms = msd(w3, Clock::now());
+                bt_commit += cw_ms;
+                bt_commit_sync += cw_ms;
             }
             for (const int b_rel : shared_kv_pending_release) release_slot_shared_kv(b_rel);
             if (bucket_graph && !in_prompt_read && !batch_on()) {
@@ -22286,12 +22320,22 @@ int main(int argc, char** argv) {
                     bt_df2_backoff_windows = 0;
                 }
 #endif
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+                std::fprintf(stderr, "strata batch breakdown (ms/window): commit_sync %.2f, emit_host %.2f, "
+                                     "emit_df2_launch %.2f, emit_df2_finish %.2f, emit_df2_defer %.2f, emit_mtp %.2f; "
+                                     "solo_t_max=%d batch_window_rows_max=%d active_slots_max=%d\n",
+                             bt_commit_sync / w, bt_emit_host / w, bt_emit_df2_launch / w, bt_emit_df2_finish / w,
+                             bt_emit_df2_defer / w, bt_emit_mtp / w,
+                             bt_solo_t_max, bt_batch_rows_max, bt_active_slots_max);
+                if (batch_mtp) {
+                    const int64_t denom = bt_proposed;
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) bt_accepted, (long long) denom,
+                                 denom > 0 ? 100.0 * (double) bt_accepted / (double) denom : 0.0);
+                }
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
-                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_commit_sync = bt_emit_host = bt_emit_df2_launch = bt_emit_df2_finish = bt_emit_df2_defer = bt_emit_mtp = 0;
+                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_proposed = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_solo_t_max = bt_batch_rows_max = bt_active_slots_max = 0;
             }
             return true;
         };
@@ -23590,7 +23634,7 @@ int main(int argc, char** argv) {
                     const std::string pr = stage_verifier(k).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
                 }
-                bt_windows = bt_rows = bt_tokens = bt_accepted = 0;
+                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_proposed = 0;
                 bt_lk_windows = bt_lk_drafts = bt_lk_ok = 0;
                 bt_rd_rows = bt_rd_turns = bt_rd_ahead = 0;
                 // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
@@ -27867,9 +27911,12 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
+                strata::program::PromptCacheRootConfig root_cfg;
+                root_cfg.leading_role_tokens = o.root_role_tokens;
                 root_at = strata::program::prompt_cache_root_boundary(
-                    ids, last_turn, o.turn_token, o.prompt_cache_root, o.tail_role_token);
+                    ids, last_turn, o.turn_token, o.prompt_cache_root, root_cfg);
+            }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -27901,11 +27948,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
-            }
+            const std::vector<int64_t> cuts = strata::program::build_prompt_checkpoint_cuts(
+                reread_to, root_at, message_at, turn_at, pin_at, n - 1);
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
