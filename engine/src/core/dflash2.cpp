@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
@@ -822,6 +823,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
+    const bool smallm_wmma = kernels::df2_smallm_wmma_active();
+    std::fprintf(stderr, "strata dflash2: small-M WMMA (2..8 cols, STRATA_DFLASH_SMALLM_WMMA): %s (%s weights)\n",
+                 smallm_wmma ? "ON" : "off", q4_ ? "Q4_0" : "Q8_0");
+    {
+        char dbuf[160];
+        std::snprintf(dbuf, sizeof dbuf, "dflash2: smallm_wmma=%d weights=%s", smallm_wmma ? 1 : 0, q4_ ? "Q4_0" : "Q8_0");
+        strata::dispatch::note(dbuf);
+    }
     return true;
 }
 
