@@ -380,6 +380,11 @@ inline bool staged_group_entry_on() {
     static const bool on = [] {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
         constexpr bool hip = true;
+        const char* rx_iq3 = std::getenv("STRATA_RX_PF_FUSED_IQ3");
+        const char* pf_fz = std::getenv("STRATA_PF_FUSED");
+        if (rx_iq3 != nullptr && rx_iq3[0] == '1' && rx_iq3[1] == '\0' &&
+            !(pf_fz != nullptr && pf_fz[0] == '0'))
+            return true;
 #else
         constexpr bool hip = false;
 #endif
@@ -1894,7 +1899,7 @@ struct Prefill::Impl {
     int32_t* ident_table = nullptr;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
-    // R9700 EXACT=1: 4-stream bit-exact concurrent resident expert dequant + hipBLASEx execution
+    // FP16 MoE multi-stream concurrent expert dequant + hipBLASEx execution (exact-N allocation)
     static constexpr int EX_STREAMS = 8;
     cudaStream_t ex_stream[EX_STREAMS] = {};
     void* ex_blas[EX_STREAMS] = {};
@@ -1904,8 +1909,24 @@ struct Prefill::Impl {
     uint16_t* ex_dq_d[EX_STREAMS] = {};
     size_t ex_dq_gu_elems = 0;
     size_t ex_dq_d_elems = 0;
+    int ex_allocated = 0;
     bool ex_init_tried = false;
     bool ex_ready = false;
+    void free_ex_mstream() {
+        for (int i = 0; i < EX_STREAMS; ++i) {
+            if (ex_stream[i]) (void) cudaStreamSynchronize(ex_stream[i]);
+            if (ex_blas[i]) { Gemm::destroy_f16_handle(ex_blas[i]); ex_blas[i] = nullptr; }
+            if (ex_done[i]) { (void) cudaEventDestroy(ex_done[i]); ex_done[i] = nullptr; }
+            if (ex_stream[i]) { (void) cudaStreamDestroy(ex_stream[i]); ex_stream[i] = nullptr; }
+            if (ex_dq_gu[i]) { (void) cudaFree(ex_dq_gu[i]); ex_dq_gu[i] = nullptr; }
+            if (ex_dq_d[i]) { (void) cudaFree(ex_dq_d[i]); ex_dq_d[i] = nullptr; }
+        }
+        if (ex_start) { (void) cudaEventDestroy(ex_start); ex_start = nullptr; }
+        ex_dq_gu_elems = 0;
+        ex_dq_d_elems = 0;
+        ex_allocated = 0;
+        ex_ready = false;
+    }
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
@@ -2106,15 +2127,7 @@ void Prefill::release() {
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
-    for (int i = 0; i < Impl::EX_STREAMS; ++i) {
-        if (impl_->ex_stream[i]) (void) cudaStreamSynchronize(impl_->ex_stream[i]);
-        if (impl_->ex_blas[i]) Gemm::destroy_f16_handle(impl_->ex_blas[i]);
-        if (impl_->ex_done[i]) (void) cudaEventDestroy(impl_->ex_done[i]);
-        if (impl_->ex_stream[i]) (void) cudaStreamDestroy(impl_->ex_stream[i]);
-        if (impl_->ex_dq_gu[i]) (void) cudaFree(impl_->ex_dq_gu[i]);
-        if (impl_->ex_dq_d[i]) (void) cudaFree(impl_->ex_dq_d[i]);
-    }
-    if (impl_->ex_start) (void) cudaEventDestroy(impl_->ex_start);
+    impl_->free_ex_mstream();
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
 #ifdef STRATA_RTX30_CUDA
     if (impl_->lm.dev && !impl_->lm.dev_borrowed) cudaFree(impl_->lm.dev);
@@ -5669,9 +5682,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
         // is given back (the issuer stays a ring ahead).
-        auto wait_copied = [&](size_t k, size_t slot) {
+        auto wait_copied_on = [&](cudaStream_t target_stream, size_t k, size_t slot) {
             if (!sparse_copied) {
-                cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
+                cudaStreamWaitEvent(target_stream, m.copied[slot], 0);
                 return;
             }
             while (a_rec.load(std::memory_order_acquire) <= k) std::this_thread::yield();
@@ -5680,7 +5693,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const size_t r = strata::prefill::copy_event_entry(k, hi, [&](size_t e) {
                 return rec_of[e % (size_t) m.ring].load(std::memory_order_acquire) == (int64_t) e;
             });
-            cudaStreamWaitEvent(m.cs, m.copied[r % (size_t) m.ring], 0);
+            cudaStreamWaitEvent(target_stream, m.copied[r % (size_t) m.ring], 0);
+        };
+        auto wait_copied = [&](size_t k, size_t slot) {
+            wait_copied_on(m.cs, k, slot);
         };
         size_t given_upto = 0;   // STRATA_I8_DEFER: the last count handed back to the stager
         auto give_back = [&](size_t upto) {
@@ -9055,10 +9071,69 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return true;
                         };
 #if defined(STRATA_USE_HIP)
+                        auto ex_mstream_cfg = []() -> std::pair<bool, int> {
+                            static const std::pair<bool, int> cfg = []() -> std::pair<bool, int> {
+                                const char* v = std::getenv("STRATA_EX_STREAMS");
+                                if (v != nullptr && v[0] != '\0') {
+                                    const int req = std::atoi(v);
+                                    if (req < 2) return {false, 1};
+                                    return {true, std::min(Impl::EX_STREAMS, req)};
+                                }
+                                if (strata::core::r9700_pf_exact() &&
+                                    strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MSTREAM", true)) {
+                                    const int req = std::max(1, std::min(Impl::EX_STREAMS,
+                                        strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_EXACT_STREAMS", 4)));
+                                    return {req >= 2, req};
+                                }
+                                return {false, 1};
+                            }();
+                            return cfg;
+                        };
+                        auto ensure_ex_mstream = [&](int ex_n, size_t need_gu, size_t need_d) -> bool {
+                            if (ex_n < 2) return false;
+                            if (!m.ex_init_tried) {
+                                m.ex_init_tried = true;
+                                size_t fb0 = 0, tb0 = 0, fb1 = 0, tb1 = 0;
+                                const bool got0 = (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess);
+                                if (!got0) (void) cudaGetLastError();
+                                bool ok_ex = (cudaEventCreateWithFlags(&m.ex_start, cudaEventDisableTiming) == cudaSuccess);
+                                for (int qi = 0; qi < ex_n && ok_ex; ++qi) {
+                                    ok_ex = (cudaStreamCreateWithFlags(&m.ex_stream[qi], cudaStreamNonBlocking) == cudaSuccess) &&
+                                            (cudaEventCreateWithFlags(&m.ex_done[qi], cudaEventDisableTiming) == cudaSuccess) &&
+                                            ((m.ex_blas[qi] = Gemm::make_f16_handle(m.ex_stream[qi])) != nullptr) &&
+                                            (cudaMalloc((void**) &m.ex_dq_gu[qi], need_gu * sizeof(uint16_t)) == cudaSuccess) &&
+                                            (cudaMalloc((void**) &m.ex_dq_d[qi], need_d * sizeof(uint16_t)) == cudaSuccess);
+                                }
+                                if (ok_ex) {
+                                    m.ex_dq_gu_elems = need_gu;
+                                    m.ex_dq_d_elems = need_d;
+                                    m.ex_allocated = ex_n;
+                                    m.ex_ready = true;
+                                    const bool got1 = (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess);
+                                    if (!got1) (void) cudaGetLastError();
+                                    const size_t staging_bytes = (size_t) ex_n * (need_gu + need_d) * sizeof(uint16_t);
+                                    const double delta_mib = (got0 && got1 && fb0 >= fb1)
+                                                                 ? (double) (fb0 - fb1) / (1024.0 * 1024.0) : -1.0;
+                                    const double free_mib = got1 ? (double) fb1 / (1024.0 * 1024.0) : -1.0;
+                                    std::fprintf(stderr,
+                                                 "strata prefill: FP16 MoE multi-stream initialized: streams=%d "
+                                                 "staging_bytes=%zu (%.2f MiB) vram_delta_mib=%.2f free_after_mib=%.1f\n",
+                                                 ex_n, staging_bytes, (double) staging_bytes / (1024.0 * 1024.0),
+                                                 delta_mib, free_mib);
+                                } else {
+                                    (void) cudaGetLastError();
+                                    m.free_ex_mstream();
+                                    std::fprintf(stderr,
+                                                 "strata prefill: FP16 MoE multi-stream (%d streams) allocation failed; "
+                                                 "freed partial resources and falling back to 1-stream\n", ex_n);
+                                }
+                            }
+                            return m.ex_ready && m.ex_allocated >= ex_n &&
+                                   m.ex_dq_gu_elems >= need_gu && m.ex_dq_d_elems >= need_d;
+                        };
                         auto try_ex_mstream = [&](bool check_stage_of) -> bool {
-                            static const bool ex_mstream_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MSTREAM", true);
-                            static const int ex_n = std::max(1, std::min(Impl::EX_STREAMS, strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_EXACT_STREAMS", 4)));
-                            if (!(strata::core::r9700_pf_exact() && ex_mstream_on && lay.native && !ws_layer &&
+                            const auto [ex_mstream_on, ex_n] = ex_mstream_cfg();
+                            if (!(ex_mstream_on && ex_n >= 2 && lay.native && !ws_layer &&
                                   !fz_staged && !group_resident && !group_gather && !i8_l && !had_d &&
                                   !order.empty() && T >= 64 && m.host_res && m.cache))
                                 return false;
@@ -9071,25 +9146,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (f.gu_type == kNvfp4 || f.d_type == kNvfp4) return false;
                             const size_t need_gu = (size_t) f.n_ff * 2u * (size_t) f.n_embd;
                             const size_t need_d = (size_t) f.n_embd * (size_t) f.n_ff;
-                            if (!m.ex_init_tried) {
-                                m.ex_init_tried = true;
-                                bool ok_ex = (cudaEventCreateWithFlags(&m.ex_start, cudaEventDisableTiming) == cudaSuccess);
-                                for (int qi = 0; qi < Impl::EX_STREAMS && ok_ex; ++qi) {
-                                    ok_ex = (cudaStreamCreateWithFlags(&m.ex_stream[qi], cudaStreamNonBlocking) == cudaSuccess) &&
-                                            (cudaEventCreateWithFlags(&m.ex_done[qi], cudaEventDisableTiming) == cudaSuccess) &&
-                                            ((m.ex_blas[qi] = Gemm::make_f16_handle(m.ex_stream[qi])) != nullptr) &&
-                                            (cudaMalloc((void**) &m.ex_dq_gu[qi], need_gu * sizeof(uint16_t)) == cudaSuccess) &&
-                                            (cudaMalloc((void**) &m.ex_dq_d[qi], need_d * sizeof(uint16_t)) == cudaSuccess);
-                                }
-                                if (ok_ex) {
-                                    m.ex_dq_gu_elems = need_gu;
-                                    m.ex_dq_d_elems = need_d;
-                                    m.ex_ready = true;
-                                } else {
-                                    (void) cudaGetLastError();
-                                }
-                            }
-                            if (!(m.ex_ready && m.ex_dq_gu_elems >= need_gu && m.ex_dq_d_elems >= need_d)) return false;
+                            if (!ensure_ex_mstream(ex_n, need_gu, need_d)) return false;
                             (void) cudaEventRecord(m.ex_start, m.cs);
                             for (int qi = 0; qi < ex_n; ++qi) {
                                 (void) cudaStreamWaitEvent(m.ex_stream[qi], m.ex_start, 0);
@@ -9113,6 +9170,88 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 Gemm::f16_with_handle(m.ex_blas[qi], m.Hh + o0 * kFF, m.ex_dq_d[qi],
                                                       m.Dm + o0 * N, ne, N, kFF);
                             }
+                            for (int qi = 0; qi < ex_n; ++qi) {
+                                (void) cudaEventRecord(m.ex_done[qi], m.ex_stream[qi]);
+                                (void) cudaStreamWaitEvent(m.cs, m.ex_done[qi], 0);
+                            }
+                            return true;
+                        };
+                        // Mixed resident + streamed multi-stream execution for stream_all layers (e.g. RX 9070 with
+                        // borrowed prefill cache slots where ~90% of experts are resident and ~10% stream via ring).
+                        auto try_ex_mstream_streamed = [&](size_t& k, size_t kend) -> bool {
+                            const auto [ex_mstream_on, ex_n] = ex_mstream_cfg();
+                            if (!(ex_mstream_on && ex_n >= 2 && lay.native && !ws_layer &&
+                                  !fz_staged && !group_resident && !group_gather && !i8_l && !had_d &&
+                                  !order.empty() && T >= 64 && m.host_res && m.cache && !m.pp))
+                                return false;
+                            const auto& f = lay.fmt[(size_t) l];
+                            constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
+                            if (f.gu_type == kNvfp4 || f.d_type == kNvfp4) return false;
+                            const size_t need_gu = (size_t) f.n_ff * 2u * (size_t) f.n_embd;
+                            const size_t need_d = (size_t) f.n_embd * (size_t) f.n_ff;
+                            if (!ensure_ex_mstream(ex_n, need_gu, need_d)) return false;
+                            auto release_to_ms = [&](int32_t e_stop) {
+                                while (k < kend && seq[k].e < e_stop) {
+                                    const int sl = (int) (k % (size_t) m.ring);
+                                    cudaEventRecord(m.used[sl], m.cs);
+                                    m.used_of[sl] = sl;
+                                    consumed = ++k;
+                                    give_back(consumed);
+                                }
+                            };
+                            (void) cudaEventRecord(m.ex_start, m.cs);
+                            for (int qi = 0; qi < ex_n; ++qi) {
+                                (void) cudaStreamWaitEvent(m.ex_stream[qi], m.ex_start, 0);
+                            }
+                            pt.mark(kPfGemmGU, cs);
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const int32_t e = order[j];
+                                release_to_ms(e);
+                                const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                                const int qi = (int) (j % (size_t) ex_n);
+                                cudaStream_t es = m.ex_stream[qi];
+                                const uint8_t* blob_dev = nullptr;
+                                int ring_sl = -1;
+                                if (k < kend && seq[k].e == e) {
+                                    ring_sl = (int) (k % (size_t) m.ring);
+                                    wait_issued(k);
+                                    pt.mark(kPfWaitCopy, cs);
+                                    wait_copied_on(es, k, (size_t) ring_sl);
+                                    blob_dev = m.stage_dev[ring_sl];
+                                } else {
+                                    const int32_t rslot = m.host_res[(size_t) l * m.g->n_expert + e];
+                                    if (rslot < 0) {
+                                        for (int qj = 0; qj < ex_n; ++qj) {
+                                            (void) cudaEventRecord(m.ex_done[qj], m.ex_stream[qj]);
+                                            (void) cudaStreamWaitEvent(m.cs, m.ex_done[qj], 0);
+                                        }
+                                        err = "prefill: an expert is neither resident nor streamed";
+                                        return false;
+                                    }
+                                    ++stats_.experts_resident;
+                                    blob_dev = m.cache->device_slot(rslot);
+                                }
+                                if (ne > 0) {
+                                    strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off,
+                                                                       f.n_ff, f.n_embd, m.ex_dq_gu[qi], es, nullptr);
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off,
+                                                                    f.n_embd * f.n_ff, m.ex_dq_d[qi], es, nullptr);
+                                }
+                                if (ring_sl >= 0) {
+                                    cudaEventRecord(m.used[ring_sl], es);
+                                    m.used_of[ring_sl] = ring_sl;
+                                    consumed = ++k;
+                                    give_back(consumed);
+                                }
+                                if (ne > 0) {
+                                    Gemm::f16_with_handle(m.ex_blas[qi], m.Xs + o0 * N, m.ex_dq_gu[qi],
+                                                          m.GU + o0 * kFF2, ne, kFF2, N);
+                                    swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, es);
+                                    Gemm::f16_with_handle(m.ex_blas[qi], m.Hh + o0 * kFF, m.ex_dq_d[qi],
+                                                          m.Dm + o0 * N, ne, N, kFF);
+                                }
+                            }
+                            release_to_ms(m.g->n_expert);
                             for (int qi = 0; qi < ex_n; ++qi) {
                                 (void) cudaEventRecord(m.ex_done[qi], m.ex_stream[qi]);
                                 (void) cudaStreamWaitEvent(m.cs, m.ex_done[qi], 0);
@@ -9189,8 +9328,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t kend = seq_start[(size_t) l + 1];
 #endif
 #if defined(STRATA_USE_HIP)
-                            if (k == kend && try_ex_mstream(false)) {
-                                // All experts in layer l are resident in m.cache -> executed concurrently across ex_n streams!
+                            const bool ms_done = (k == kend) ? try_ex_mstream(false) : try_ex_mstream_streamed(k, kend);
+                            if (!ms_done && !err.empty()) return false;
+                            if (ms_done) {
+                                // Experts in layer l executed concurrently across ex_n streams!
                             } else
 #endif
                             {
