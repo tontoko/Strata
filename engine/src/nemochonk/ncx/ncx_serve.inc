@@ -237,9 +237,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         cur_img = has_img;
         e.img_active = false;
         if (has_img) {
-            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt.
+            // Serve's chat template sends ONE [IMG] placeholder per image (like Inkling/Ling-3.2); expand each to its grid_h x grid_w
+            // Pixtral token layout ([IMG] / [IMG_BREAK] / [IMG_END]) here, while still accepting pre-expanded prompts (n10 == total).
             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             std::vector<uint16_t> all;
+            std::vector<std::pair<int, int>> grids;
+            grids.reserve(image_paths.size());
             size_t total = 0;
             bool bad = false;
             for (auto& pth : image_paths) {
@@ -252,13 +256,43 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     bad = true;
                     break;
                 }
+                grids.emplace_back(gh, gw);
                 total += (size_t)gh * (size_t)gw;
                 all.insert(all.end(), emb.begin(), emb.end());
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
-            if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            bool expand_single = (n10 == image_paths.size()) && (n10 != total);
+            if (!expand_single && n10 == image_paths.size()) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    if (ids[i] == 10 && (i + 1 >= ids.size() || ids[i + 1] != 13)) {
+                        expand_single = true;
+                        break;
+                    }
+                }
+            }
+            if (expand_single) {
+                std::vector<int> expanded;
+                expanded.reserve(ids.size() + total + grids.size() * 16);
+                std::vector<int> img_ids, img_rows;
+                size_t img_idx = 0;
+                for (int t : ids) {
+                    if (t == 10) {
+                        ncx_vision_image_tokens(grids[img_idx].first, grids[img_idx].second, img_ids, img_rows);
+                        expanded.insert(expanded.end(), img_ids.begin(), img_ids.end());
+                        ++img_idx;
+                    } else {
+                        expanded.push_back(t);
+                    }
+                }
+                ids.swap(expanded);
+                if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+            } else if (n10 != total) {
+                std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total);
+                std::fflush(stdout);
+                continue;
+            }
             e.img_emb.swap(all);
             e.img_count = total;
             e.img_next = 0;
