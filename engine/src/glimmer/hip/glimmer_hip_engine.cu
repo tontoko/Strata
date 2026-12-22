@@ -382,6 +382,8 @@ struct DeviceWorkspace {
     bool has_wmma = false;
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     cudaStream_t stream = nullptr;
+    cudaStream_t deq_stream = nullptr;
+    CudaEventGuard deq_entry, panel_ready[2], panel_consumed[2];
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
@@ -505,6 +507,15 @@ struct DeviceWorkspace {
                               ev_emb_h2d || ev_tok_h2d || !ptrs_.empty() || !vmm_k.empty() || !vmm_v.empty());
         if (any_gpu) cudaSetDevice(dev);
 
+        if (deq_stream) {
+            cudaStreamSynchronize(deq_stream);
+            cudaStreamSynchronize(stream);
+            cudaStreamDestroy(deq_stream);
+            deq_stream = nullptr;
+            deq_entry.reset();
+            for (auto& e : panel_ready) e.reset();
+            for (auto& e : panel_consumed) e.reset();
+        }
         ev_emb_h2d.reset();
         ev_tok_h2d.reset();
         ev_x_ready.reset();
@@ -1444,6 +1455,13 @@ struct GlimmerEngine::Impl {
             w.is_uma = (prop.integrated != 0);
 
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
+            const char* overlap = std::getenv("GLIMMER_DEQ_OVERLAP");
+            if (w.has_wmma && overlap && std::strcmp(overlap, "1") == 0) {
+                GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.deq_stream, cudaStreamNonBlocking));
+                w.deq_entry.create(d, cudaEventDisableTiming);
+                for (auto& e : w.panel_ready) e.create(d, cudaEventDisableTiming);
+                for (auto& e : w.panel_consumed) e.create(d, cudaEventDisableTiming);
+            }
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
             w.ev_tok_h2d.create(d, cudaEventDisableTiming);
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
@@ -2185,17 +2203,59 @@ struct GlimmerEngine::Impl {
             }
             const int max_tile_rows = panels::rows(w.tile_deq_panel_bytes, K);
             const float alpha = nvfp4_s;
-            for (int row0 = 0, ti = 0; row0 < N; ++ti) {
-                const int tile_n = std::min(max_tile_rows, N - row0);
-                auto* panel = reinterpret_cast<__nv_bfloat16*>(
-                    w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
-                if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
-                    throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
+            // Only immutable weights and the two dedicated panels cross streams.
+            // shared_act (x_bf16 / q8_1), output and GEMM stay on the main stream.
+            bool overlap = false;
+            if (w.deq_stream && T > 16 && N > max_tile_rows) {
+                hipStreamCaptureStatus status{};
+                GLIMMER_CUDA_CHECK(hipStreamIsCapturing(w.stream, &status));
+                overlap = status == hipStreamCaptureStatusNone;
+            }
+            // HIP forbids overwriting a pending recording. A never-recorded
+            // event synchronizes immediately. Only wait on the prior generation,
+            // never on the current panel's producer before queuing its consumer.
+            auto record = [](cudaEvent_t event, cudaStream_t stream) {
+                GLIMMER_CUDA_CHECK(cudaEventSynchronize(event));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(event, stream));
+            };
+            const auto producer = overlap ? w.deq_stream : w.stream;
+            try {
+                if (overlap) {
+                    // Fence both panels against earlier serial projects and graph replays.
+                    record(w.deq_entry.get(), w.stream);
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(producer, w.deq_entry.get(), 0));
                 }
-                if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
-                    throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
+                for (int row0 = 0, ti = 0; row0 < N; ++ti) {
+                    const int slot = ti & 1;
+                    const int tile_n = std::min(max_tile_rows, N - row0);
+                    auto* panel = reinterpret_cast<__nv_bfloat16*>(
+                        w.tile_deq_buf + static_cast<size_t>(slot) * w.tile_deq_panel_bytes);
+                    if (overlap && ti >= 2) {
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(producer, w.panel_consumed[slot].get(), 0));
+                    }
+                    if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, producer)) {
+                        throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
+                    }
+                    if (overlap) {
+                        // The final ready wait also joins all producer work back to main.
+                        record(w.panel_ready[slot].get(), producer);
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.panel_ready[slot].get(), 0));
+                    }
+                    if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
+                        throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
+                    }
+                    row0 += tile_n;
+                    if (overlap && N - row0 > max_tile_rows) {
+                        record(w.panel_consumed[slot].get(), w.stream);
+                    }
                 }
-                row0 += tile_n;
+            } catch (...) {
+                // A failed launch can skip the join. Drain before scratch reuse.
+                if (overlap) {
+                    cudaStreamSynchronize(producer);
+                    cudaStreamSynchronize(w.stream);
+                }
+                throw;
             }
             return;
         }
