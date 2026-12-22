@@ -2601,6 +2601,8 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        can_byield = (self.batch > 1) and self._supports_byield()
+        no_handoff = has_muse_images or (self.batch <= 1)
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2728,8 +2730,8 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (self._supports_byield() and reserved is None and not out and not embeddings
-                                and yields < self.YIELDS_MAX and self._shorter_waiting(len(prompt))):
+                        if (can_byield and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                                self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -2745,15 +2747,15 @@ class StrataEngine:
                         if clamped > 0 and (self.progress is None or clamped > self.progress[0]):
                             self.progress = (clamped, ptotal)
 
-                    for x in self._control(cancel, arrived, stop_when=None if has_muse_images else others,
-                                           on_quiet=None if has_muse_images else give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if no_handoff else others,
+                                           on_quiet=None if (no_handoff or not can_byield) else give_way,
                                            want_lp=want_lp, lines_q=lines_q, on_progress=solo_progress):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            if not has_muse_images:
+                            if not no_handoff and can_byield:
                                 give_way()
                             yield None
                     phase = "none"                          # its DONE is read
@@ -2908,7 +2910,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (self._supports_byield() and not asked and not embeddings and yields < self.YIELDS_MAX and
+                        if (can_byield and not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
