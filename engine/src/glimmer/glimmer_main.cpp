@@ -585,6 +585,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             continue;
         }
+        if (line == "BYIELD" || line.rfind("BYIELD ", 0) == 0) {
+            continue;
+        }
         if (line.rfind("BSTOP ", 0) == 0) {
             int slot = -1;
             const auto f = split_ws(line);
