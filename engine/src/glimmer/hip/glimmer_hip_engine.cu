@@ -10,6 +10,7 @@
 #endif
 
 #include "glimmer_hip_compat.hpp"
+#include "glimmer_hip_panels.hpp"
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
@@ -1439,9 +1440,8 @@ struct GlimmerEngine::Impl {
                 (!w.is_uma && prop.totalGlobalMem >= (19ull << 30))
                     ? (128ull << 20)
                     : (2ull * DeviceWorkspace::kTileDeqPanelBytes);
-            w.tile_deq_pool_bytes = std::max<size_t>(
-                hip_default_tile_pool,
-                static_cast<size_t>(plan.tile_deq_pool_bytes));
+            w.tile_deq_pool_bytes = panels::pool_bytes(std::getenv("GLIMMER_TILE_DEQ_POOL_MIB"),
+                std::max(hip_default_tile_pool, plan.tile_deq_pool_bytes));
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             w.d_amax_u32   = w.alloc<uint32_t>(1);
@@ -2222,7 +2222,7 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4. Prefill T > 16: 32 MiB (2 x 16 MiB) Double-Buffered Tiled Unpack + GEMM!
+        // 4. Prefill T > 16: Double-Buffered Tiled Unpack + GEMM!
         const float nvfp4_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
 
         // 4a. RDNA3 / RDNA3.5 / RDNA4 BF16 Wave32 WMMA tiled prefill (zero rocBLAS!).
@@ -2233,15 +2233,9 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) /
-                                                 static_cast<size_t>(K));
-            if (max_tile_rows >= 64) max_tile_rows &= ~63;
-            else if (max_tile_rows >= 16) max_tile_rows &= ~15;
-            if (max_tile_rows < 1) {
-                throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));
-            }
+            const int max_tile_rows = panels::rows(w.tile_deq_panel_bytes, K);
             const float alpha = nvfp4_s;
-            for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+            for (int row0 = 0, ti = 0; row0 < N; ++ti) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
                     w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
@@ -2251,6 +2245,7 @@ struct GlimmerEngine::Impl {
                 if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
                 }
+                row0 += tile_n;
             }
             return;
         }
@@ -2261,15 +2256,9 @@ struct GlimmerEngine::Impl {
             w.x_f16_fmt = ActBufFormat::Fp16;
             w.q8_1_valid = false;
         }
-        int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__half)) /
-                                             static_cast<size_t>(K));
-        if (max_tile_rows >= 64) max_tile_rows &= ~63;
-        else if (max_tile_rows >= 16) max_tile_rows &= ~15;
-        if (max_tile_rows < 1) {
-            throw std::runtime_error("FP16 tile unpack pool too small for K=" + std::to_string(K));
-        }
+        const int max_tile_rows = panels::rows(w.tile_deq_panel_bytes, K);
         const float alpha = nvfp4_s;
-        for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+        for (int row0 = 0, ti = 0; row0 < N; ++ti) {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
                 w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
@@ -2279,6 +2268,7 @@ struct GlimmerEngine::Impl {
             if (!hip_wmma::gemm_f16(w.x_f16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, false)) {
                 throw CudaError("hip_wmma::gemm_f16 tiled prefill failed qtype=" + std::to_string(qt));
             }
+            row0 += tile_n;
         }
     }
 
