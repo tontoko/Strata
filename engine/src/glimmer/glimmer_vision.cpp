@@ -23,6 +23,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <atomic>
 #include <vector>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -404,6 +405,32 @@ inline uint16_t f32_to_bf16_rne_host(float v) noexcept {
 }
 #endif
 
+#if defined(STRATA_VISION_CUDA)
+bool prepare_bf16(const RawTensor& w, uint16_t* dst, int n_threads) {
+    const int K = w.n_in, N = w.n_out;
+    const int workers = w.qtype == 8 && N >= 256 ? std::clamp(n_threads, 1, 8) : 1;
+    std::vector<float> scratch(static_cast<size_t>(workers) * K);
+    std::atomic<bool> ok{true};
+    auto convert = [&](int i) {
+        float* row = scratch.data() + static_cast<size_t>(i) * K;
+        for (int n = N * i / workers; n < N * (i + 1) / workers; ++n) {
+            if (!dequant_row(w.qtype, w.data + static_cast<size_t>(n) * w.row_bytes, row, K)) {
+                ok = false;
+                return;
+            }
+            for (int k = 0; k < K; ++k)
+                dst[static_cast<size_t>(n) * K + k] = f32_to_bf16_rne_host(row[k]);
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        for (int i = 1; i < workers; ++i) pool.emplace_back(convert, i);
+        convert(0);
+    }
+    return ok.load();
+}
+#endif
+
 using VisionClock = std::chrono::steady_clock;
 struct VisionProfile {
     int linear = 0, attention = 0, fallback = 0;
@@ -430,17 +457,7 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
         } else {
             // One-time host dequant to BF16 for Q8_0/F32/F16/Q4_* mmproj weights, then cached on GPU.
             std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * static_cast<size_t>(K));
-            std::vector<float> tmp_row(static_cast<size_t>(K));
-            bool deq_ok = true;
-            for (int n = 0; n < N; ++n) {
-                const uint8_t* wrow = w.data + static_cast<size_t>(n) * w.row_bytes;
-                if (!dequant_row(w.qtype, wrow, tmp_row.data(), K)) {
-                    deq_ok = false;
-                    break;
-                }
-                uint16_t* dst = w_bf16.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
-                for (int k = 0; k < K; ++k) dst[k] = f32_to_bf16_rne_host(tmp_row[static_cast<size_t>(k)]);
-            }
+            const bool deq_ok = prepare_bf16(w, w_bf16.data(), n_threads);
             vis_prof.prepare_ms += std::chrono::duration<double, std::milli>(VisionClock::now() - start).count();
             if (deq_ok) {
                 gpu_ok = vision_cuda::linear_bf16(w.data, w_bf16.data(), K, N, x, y, T, x_staged);
