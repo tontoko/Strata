@@ -40,3 +40,29 @@ g++ -std=c++20 -pthread -O2 -ffunction-sections -fdata-sections -Wl,--gc-section
 "$DEV/test-vision-rne"
 python3 -B probes/check_spill.py "$DEV/strata-glimmer" gfx1201
 ```
+
+## HIP prefill panels
+
+GLIMMER_TILE_DEQ_POOL_MIB overrides the planned total with an even integer
+from 32 through 256. Two equal panels share this pool. At K=6656, the
+32/96/160 MiB settings fit 1216/3776/6272 rows per panel after rounding
+down to 64 rows. A larger pool can reduce the number of launches but
+also leave fewer tiles available for overlap.
+
+GLIMMER_DEQ_OVERLAP=1 enables a separate nonblocking stream for BF16
+weight unpack on multi-tile WMMA projections with T > 16 outside graph
+capture. The default is serial. No extra tensor buffer is allocated.
+Runtime stream/event overhead and throughput need measurement on device.
+
+For isolated Halo C1 tests, keep chunk 4096 and compare each pool with
+overlap off and on, using the same fixed prompt and continuation. Check
+the startup tile_mib field. The clean_bench.py runner strips GLIMMER_*
+from the inherited environment, so pass these options through run()'s
+flags argument when using it. Its TF check covers top-64 plus LSE only.
+
+CPU-only boundary test from engine/src/glimmer:
+
+```sh
+g++ -std=c++20 -fsanitize=undefined -fno-sanitize-recover=all probes/test_panels.cpp -o "$DEV/test-panels"
+"$DEV/test-panels"
+```
