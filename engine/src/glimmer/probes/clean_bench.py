@@ -109,7 +109,10 @@ def run(root, gpu, name, parallel, dev, extra, flags):
     (out / "config.json").write_text(json.dumps(dict(cmd=list(map(str, cmd)), flags=flags,
                                                      sha256=hashlib.sha256(binary.read_bytes()).hexdigest())))
     idle(rx)
-    peak = 0
+    cgroup = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1].lstrip("/")
+    limit = (cgroup / "memory.swap.max").read_text().strip()
+    require(limit == "0", "use systemd-run --user --scope -p MemorySwapMax=0")
+    peak = samples = 0
     start = time.monotonic()
     with (out / "stdout").open("w") as stdout, (out / "stderr").open("w") as stderr:
         with subprocess.Popen(cmd, cwd=out, env=env, text=True, stdin=subprocess.PIPE,
@@ -118,6 +121,14 @@ def run(root, gpu, name, parallel, dev, extra, flags):
                 proc.stdin.write(commands)
                 proc.stdin.close()
                 while proc.poll() is None:
+                    try:
+                        status = Path(f"/proc/{proc.pid}/status").read_text()
+                    except (ProcessLookupError, FileNotFoundError):
+                        continue
+                    swap = re.search(r"^VmSwap:\s+(\d+)", status, re.M)
+                    if swap:
+                        require(int(swap[1]) == 0, "engine swapped")
+                        samples += 1
                     peak = max(peak, memory(1, "vram_used") if rx else memory(2, "gtt_used"))
                     require(not rx or memory(1, "vram_total") - peak >= 576*MIB, "VRAM safety margin reached")
                     require(time.monotonic() - start < 1500, "timeout")
@@ -137,7 +148,9 @@ def run(root, gpu, name, parallel, dev, extra, flags):
             require(f"paged=1 effective_prefill_chunk={chunk} " in log and
                     f"pos=0 rows={chunk}\n" in log, "unexpected paged chunk")
             require(not flags.get("GLIMMER_PAGED_GPU_EMBED") or "gpu_emb=1" in log, "no gather")
-    result.update(wall=elapsed, peak_mib=peak/MIB)
+    require(samples > 0, "missing swap samples")
+    result.update(memory_swap_max=int(limit), vm_swap_kib=0, samples=samples,
+                  wall=elapsed, peak_mib=peak/MIB)
     (out / "metrics.json").write_text(json.dumps(result))
     return result
 
