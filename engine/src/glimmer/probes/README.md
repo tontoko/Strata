@@ -8,7 +8,7 @@ sampling at 20 ms cannot guarantee detection of sub-sample peaks.
 
 From engine/src/glimmer with TMPDIR on disk, run
 `python3 -B probes/clean_bench.py --check-only`, then
-`python3 -B probes/clean_bench.py`. Repeat with `--tokens 16384` for long prefill.
+`systemd-run --user --scope -p MemorySwapMax=0 python3 -B probes/clean_bench.py`. Repeat with `--tokens 16384` for long prefill.
 The reference is the sibling non-dev binary. Logs, hashes, jobs, TF files
 and screen.json stay in a new directory under TMPDIR. An error aborts the run.
 A parity mismatch returns nonzero after the matrix.
