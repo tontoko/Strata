@@ -1919,6 +1919,14 @@ struct GlimmerEngine::Impl {
             size_t reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
                 : std::max<size_t>(768ull << 20, total_b / 16u);
+            if (const char* value = std::getenv("GLIMMER_IQ_REPACK_RESERVE_MIB");
+                !ws[d].is_uma && value && *value) {
+                const std::string option(value);
+                if (option.size() > 6 || option.find_first_not_of("0123456789") != std::string::npos ||
+                    std::stoul(option) < 512)
+                    throw std::invalid_argument("GLIMMER_IQ_REPACK_RESERVE_MIB requires >=512");
+                reserve = size_t(std::stoul(option)) << 20;
+            }
 #ifdef _WIN32
             if (!ws[d].is_uma) {
                 // Keep generous dedicated WDDM headroom (especially under paged batching) so IQ repack never spills.
@@ -1946,7 +1954,7 @@ struct GlimmerEngine::Impl {
                     (void)cudaGetLastError();
                     break;
                 }
-                const size_t transient_floor = ws[d].is_uma ? (2ull << 30) : (256ull << 20);
+                const size_t transient_floor = ws[d].is_uma ? (2ull << 30) : (512ull << 20);
                 if (cur_free < c.new_bytes + transient_floor) continue;
 
                 void* dst_ptr = nullptr;
