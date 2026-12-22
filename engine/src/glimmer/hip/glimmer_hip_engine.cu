@@ -1141,6 +1141,16 @@ struct GlimmerEngine::Impl {
             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
         }
+        int requested_paged = 256;
+        if (parallel_slots > 1 && parallel_slots < 16) {
+            if (const char* value = std::getenv("GLIMMER_BATCH_PREFILL_CHUNK"); value && *value) {
+                const std::string option(value);
+                if (option != "256" && option != "512" && option != "1024" && option != "2048")
+                    throw std::invalid_argument("GLIMMER_BATCH_PREFILL_CHUNK expects 256/512/1024/2048");
+                requested_paged = std::stoi(option);
+                kMaxChunk = std::max(kMaxChunk, requested_paged);
+            }
+        }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
 
@@ -1370,7 +1380,7 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
+            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : requested_paged);
             const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
                                             ? std::max(batch_prefill_chunk, 2048)
                                             : batch_prefill_chunk;
@@ -4003,6 +4013,10 @@ struct GlimmerEngine::Impl {
 
     bool forward_paged_tokens_slot(int slot, const int32_t* token_ids, int T, int pos0,
                                    LogitMode logit_mode, bool capture_taps, std::string& err) {
+        if (T <= 0 || T > batch_prefill_chunk || T > kMaxChunk || pos0 < 0 || pos0 > max_ctx - T) {
+            err = "paged input outside workspace or context";
+            return false;
+        }
         if (prof_rounds) std::fprintf(stderr, "[PROFILE] paged_tokens slot=%d pos=%d rows=%d\n", slot, pos0, T);
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
         auto& w = ws[0];
@@ -4034,6 +4048,10 @@ struct GlimmerEngine::Impl {
 
     bool forward_paged_embeddings_slot(int slot, const float* emb_f32, int T, int pos0,
                                        LogitMode logit_mode, bool capture_taps, std::string& err) {
+        if (T <= 0 || T > batch_prefill_chunk || T > kMaxChunk || pos0 < 0 || pos0 > max_ctx - T) {
+            err = "paged input outside workspace or context";
+            return false;
+        }
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
@@ -4267,8 +4285,10 @@ struct GlimmerEngine::Impl {
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
-        for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
-            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
+        const int admission_chunk = batch_active_count_impl() > 0
+            ? std::min(256, batch_prefill_chunk) : batch_prefill_chunk;
+        for (int off = reused; off < prefix_end; off += admission_chunk) {
+            const int chunk = std::min(admission_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
