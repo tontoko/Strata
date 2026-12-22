@@ -4029,8 +4029,15 @@ struct GlimmerEngine::Impl {
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
-        wait_h_emb();
-        model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        const char* embed = std::getenv("GLIMMER_PAGED_GPU_EMBED");
+        const bool gpu_emb = embed && std::strcmp(embed, "1") == 0 && can_gpu_embed();
+        if (gpu_emb) {
+            wait_h_tok();
+            std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
+        } else {
+            wait_h_emb();
+            model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        }
         for (int i = 0; i < T; ++i) {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
@@ -4042,12 +4049,21 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             w.d_prefill_slot_pos, h_prefill_slot_pos.data(),
             static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-        h_emb_busy = true;
-        h_emb_busy_dev = 0;
+        if (gpu_emb) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_tok_ids, h_tok_ids.get(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+            h_tok_busy = true;
+            kernels::launch_gather_embed_f32(d_emb_table, model.tok_embd.qtype,
+                w.d_tok_ids, w.res, T, H, model.cfg.vocab_size, w.stream, true, model.cfg.rms_eps);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
 
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
                            logit_mode, capture_taps, /*is_batched_decode=*/false);
