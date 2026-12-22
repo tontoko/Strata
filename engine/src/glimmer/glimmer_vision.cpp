@@ -13,6 +13,7 @@
 #define STBI_ONLY_BMP
 #include "stb_image.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -403,6 +404,13 @@ inline uint16_t f32_to_bf16_rne_host(float v) noexcept {
 }
 #endif
 
+using VisionClock = std::chrono::steady_clock;
+struct VisionProfile {
+    int linear = 0, attention = 0, fallback = 0;
+    double prepare_ms = 0, linear_ms = 0, attention_ms = 0;
+};
+thread_local VisionProfile vis_prof;
+
 void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
                   bool use_gpu = false, bool x_staged = false) {
     const int N = w.n_out;
@@ -412,6 +420,7 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
     (void)x_staged;
 #if defined(STRATA_VISION_CUDA)
     if (use_gpu && vision_cuda_env_allowed() && w.data != nullptr) {
+        const auto start = VisionClock::now();
         bool gpu_ok = false;
         if (vision_cuda::has_cached_weight(w.data)) {
             gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
@@ -432,10 +441,14 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
                 uint16_t* dst = w_bf16.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
                 for (int k = 0; k < K; ++k) dst[k] = f32_to_bf16_rne_host(tmp_row[static_cast<size_t>(k)]);
             }
+            vis_prof.prepare_ms += std::chrono::duration<double, std::milli>(VisionClock::now() - start).count();
             if (deq_ok) {
                 gpu_ok = vision_cuda::linear_bf16(w.data, w_bf16.data(), K, N, x, y, T, x_staged);
             }
         }
+        vis_prof.linear_ms += std::chrono::duration<double, std::milli>(VisionClock::now() - start).count();
+        if (gpu_ok) ++vis_prof.linear;
+        else ++vis_prof.fallback;
         if (gpu_ok) {
             if (bias) {
                 for (int t = 0; t < T; ++t) {
@@ -675,6 +688,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
 }
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
+    vis_prof = {};
+    const auto vision_start = VisionClock::now();
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
     int img_w = 0, img_h = 0, img_c = 0;
@@ -845,9 +860,13 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         bool attn_done = false;
 #if defined(STRATA_VISION_CUDA)
         if (gpu_on && vision_cuda_env_allowed()) {
+            const auto attn_start = VisionClock::now();
             attn_done = vision_cuda::attention_heads(
                 q.data(), k.data(), v.data(), attn_out.data(),
                 n_patches, H, head_dim, n_head, attn_scale);
+            vis_prof.attention_ms += std::chrono::duration<double, std::milli>(VisionClock::now() - attn_start).count();
+            if (attn_done) ++vis_prof.attention;
+            else ++vis_prof.fallback;
         }
 #endif
         if (!attn_done) {
@@ -949,6 +968,11 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 
     constexpr float kPerceptionEmbNormEps = 1e-5f;
     rms_norm_inplace_no_weight(out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);
+    if (std::getenv("GLIMMER_PROFILE") || vis_prof.fallback)
+        std::fprintf(stderr, "[PROFILE] vision_ms=%.2f prepare_ms=%.2f linear_gpu_ms=%.2f attention_gpu_ms=%.2f linear=%d attention=%d fallback=%d\n",
+                     std::chrono::duration<double, std::milli>(VisionClock::now() - vision_start).count(),
+                     vis_prof.prepare_ms, vis_prof.linear_ms - vis_prof.prepare_ms, vis_prof.attention_ms,
+                     vis_prof.linear, vis_prof.attention, vis_prof.fallback);
     return true;
 }
 
