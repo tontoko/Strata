@@ -11,6 +11,9 @@
 #include <cuda_runtime.h>
 #endif
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -18,7 +21,38 @@
 
 namespace strata::glimmer::vision_cuda {
 
+#if defined(STRATA_USE_HIP)
+bool has_rdna_wmma();
+bool rdna_linear(const float*, uint16_t*, const uint16_t*, float*, int, int, int);
+#endif
+
 namespace {
+
+#if defined(STRATA_USE_HIP)
+uint16_t* g_bf = nullptr;
+size_t g_bfcap = 0;
+size_t g_weight_bytes = 0;
+
+size_t cache_limit() {
+    const char* value = std::getenv("GLIMMER_VISION_CACHE_MIB");
+    if (!value) return size_t{4096} << 20;
+    char* end = nullptr;
+    const auto mib = std::strtoul(value, &end, 10);
+    return end != value && !*end && mib <= 65536 ? size_t(mib) << 20 : 0;
+}
+#endif
+
+bool room(size_t bytes) {
+#if defined(STRATA_USE_HIP)
+    size_t available = 0, total = 0;
+    // Leave 512 MiB plus a margin for allocation granularity.
+    return hipMemGetInfo(&available, &total) == hipSuccess && available >= bytes &&
+           available - bytes >= (size_t{576} << 20);
+#else
+    (void)bytes;
+    return true;
+#endif
+}
 
 std::mutex g_vis_mu;
 std::unordered_map<const void*, uint16_t*> g_wcache;
@@ -176,6 +210,7 @@ bool grow_f32_buf(float*& p, size_t& cap, size_t need) {
         p = nullptr;
         cap = 0;
     }
+    if (!room(need * sizeof(float))) return false;
     if (cudaMalloc(&p, need * sizeof(float)) != cudaSuccess) {
         (void)cudaGetLastError();
         p = nullptr;
@@ -201,11 +236,17 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     std::lock_guard<std::mutex> lock(g_vis_mu);
     (void)cudaSetDevice(0);
 
+    if (!x_staged) g_staged_x = nullptr;
     auto wit = g_wcache.find(cache_key);
     if (wit == g_wcache.end()) {
         if (!w_bf16_host) return false;
         uint16_t* d = nullptr;
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
+#if defined(STRATA_USE_HIP)
+        const size_t limit = cache_limit();
+        if (g_weight_bytes > limit || wn > (limit - g_weight_bytes) / sizeof(uint16_t) ||
+            !room(wn * sizeof(uint16_t))) return false;
+#endif
         if (cudaMalloc(&d, wn * sizeof(uint16_t)) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
@@ -216,6 +257,9 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             return false;
         }
         wit = g_wcache.emplace(cache_key, d).first;
+#if defined(STRATA_USE_HIP)
+        g_weight_bytes += wn * sizeof(uint16_t);
+#endif
     }
 
     const size_t xn = static_cast<size_t>(T) * static_cast<size_t>(n_in);
@@ -238,9 +282,31 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
         g_staged_n = xn;
     }
 
-    const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>((n_out + 31) / 32));
-    bf16_gemm_tiled<<<grid, 256>>>(wit->second, g_xd, g_yd, n_in, n_out, T);
-    if (cudaGetLastError() != cudaSuccess) return false;
+#if defined(STRATA_USE_HIP)
+    const char* opt = std::getenv("GLIMMER_VISION_WMMA");
+    const bool wmma = opt && !std::strcmp(opt, "1") && !(n_in % 16) && !(n_out % 16)
+                      && has_rdna_wmma();
+    if (wmma && xn > g_bfcap) {
+        if (g_bf) (void)cudaFree(g_bf);
+        g_bf = nullptr;
+        g_bfcap = 0;
+        if (room(xn * sizeof(uint16_t))) {
+            if (cudaMalloc(&g_bf, xn * sizeof(uint16_t)) == cudaSuccess) g_bfcap = xn;
+            else (void)cudaGetLastError();
+        }
+    }
+    if (wmma && xn <= g_bfcap) {
+        if (!rdna_linear(g_xd, g_bf, wit->second, g_yd, T, n_out, n_in)) return false;
+        static bool reported = false;
+        if (!reported) std::fprintf(stderr, "[vision] dispatch=rdna_bf16_wmma\n");
+        reported = true;
+    } else
+#endif
+    {
+        const dim3 grid(static_cast<unsigned>((T + 31) / 32), static_cast<unsigned>((n_out + 31) / 32));
+        bf16_gemm_tiled<<<grid, 256>>>(wit->second, g_xd, g_yd, n_in, n_out, T);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
     if (cudaMemcpy(y_host, g_yd, yn * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -288,6 +354,12 @@ void clear_cache() {
         if (kv.second) (void)cudaFree(kv.second);
     }
     g_wcache.clear();
+#if defined(STRATA_USE_HIP)
+    g_weight_bytes = 0;
+    if (g_bf) (void)cudaFree(g_bf);
+    g_bf = nullptr;
+    g_bfcap = 0;
+#endif
     if (g_xd) { (void)cudaFree(g_xd); g_xd = nullptr; g_xcap = 0; }
     if (g_yd) { (void)cudaFree(g_yd); g_yd = nullptr; g_ycap = 0; }
     if (g_qd) { (void)cudaFree(g_qd); g_qd = nullptr; g_qcap = 0; }

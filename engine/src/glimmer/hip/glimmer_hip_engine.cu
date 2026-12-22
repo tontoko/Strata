@@ -48,6 +48,20 @@
 
 namespace strata::glimmer {
 
+namespace vision_cuda {
+bool has_rdna_wmma() { return hip_wmma::device_has_wmma(0); }
+
+bool rdna_linear(const float* x, uint16_t* staging, const uint16_t* weights,
+                 float* y, int m, int n, int k) {
+    if (m > (INT_MAX - 255) / k) return false;
+    auto* a = reinterpret_cast<__hip_bfloat16*>(staging);
+    kernels::k_f32_to_bf16<<<(m * k + 255) / 256, 256>>>(x, a, m * k);
+    if (hipGetLastError() != hipSuccess) return false;
+    return hip_wmma::gemm_bf16(a, reinterpret_cast<const __hip_bfloat16*>(weights),
+                               y, m, n, k, n, 1.f, nullptr, true);
+}
+} // namespace vision_cuda
+
 namespace {
 
 inline double now_sec() {
