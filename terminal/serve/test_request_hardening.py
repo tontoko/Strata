@@ -85,12 +85,20 @@ class Hardening(unittest.TestCase):
             self.assertEqual(r.status, 400, value)
             c.close()
 
-    def test_default_limit_is_generous(self):
+    def test_default_limit_rejects_one_byte_over(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_MAX_BODY_MIB", None)
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            self.addCleanup(c.close)
+            c.request("POST", "/v1/chat/completions", headers={"Content-Length": str((128 << 20) + 1)})
+            self.assertEqual(c.getresponse().status, 413)
+
+    def test_default_limit_is_128_mib(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("STRATA_MAX_BODY_MIB", None)
-            self.assertEqual(body_limit(), 256 << 20)
+            self.assertEqual(body_limit(), 128 << 20)
         with mock.patch.dict(os.environ, {"STRATA_MAX_BODY_MIB": "junk"}):
-            self.assertEqual(body_limit(), 256 << 20)
+            self.assertEqual(body_limit(), 128 << 20)
 
     # A request whose sampling field has the wrong JSON type is a 400 that names the field, not a greedy reply.
     # Only types are checked: in-type values of any range, and null fields, answer as before.
