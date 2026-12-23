@@ -741,6 +741,14 @@ struct LinearContext {
     std::vector<uint16_t> w_bf16_scratch;
     std::atomic<bool> cancelled{false};
     const std::function<bool()>* should_cancel = nullptr;
+    const bool profile = std::getenv("GLIMMER_PROFILE") && std::strcmp(std::getenv("GLIMMER_PROFILE"), "1") == 0;
+    int linear_hits = 0, attention_hits = 0, fallback = 0;
+    double prepare_ms = 0, linear_ms = 0, attention_ms = 0;
+    using Clock = std::chrono::steady_clock;
+    auto start() const { return profile ? Clock::now() : Clock::time_point{}; }
+    double elapsed(Clock::time_point t) const {
+        return profile ? std::chrono::duration<double, std::milli>(Clock::now() - t).count() : 0;
+    }
     int gpu_ops = 0;
     int total_ops = 0;
     bool logged_gpu_fallback = false;
@@ -886,6 +894,7 @@ void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
     (void)x_staged;
 #if defined(STRATA_VISION_CUDA)
     if (use_gpu && !accum_init && vision_cuda_env_allowed() && w.data != nullptr) {
+        const auto start = ctx.start();
         bool gpu_ok = false;
         if (vision_cuda::has_cached_weight(w.data)) {
             gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
@@ -917,10 +926,13 @@ void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
                     for (int k = 0; k < K; ++k) dst[k] = f32_to_bf16_rne_host(tmp.ptr[k]);
                 }
             });
+            ctx.prepare_ms += ctx.elapsed(start);
             if (deq_ok.load(std::memory_order_relaxed)) {
                 gpu_ok = vision_cuda::linear_bf16(w.data, ctx.w_bf16_scratch.data(), K, N, x, y, T, x_staged);
             }
         }
+        ctx.linear_ms += ctx.elapsed(start);
+        if (gpu_ok) ++ctx.linear_hits; else ++ctx.fallback;
         if (gpu_ok) {
             ++ctx.gpu_ops;
             if (bias) {
@@ -1862,9 +1874,12 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         ++ctx.total_ops;
 #if defined(STRATA_VISION_CUDA)
         if (gpu_on && vision_cuda_env_allowed()) {
+            const auto start = ctx.start();
             attn_done = vision_cuda::attention_heads(
                 q.data(), k.data(), v.data(), attn_out.data(),
                 n_patches, H, head_dim, n_head, attn_scale);
+            ctx.attention_ms += ctx.elapsed(start);
+            if (attn_done) ++ctx.attention_hits; else ++ctx.fallback;
             if (attn_done) ++ctx.gpu_ops;
         }
 #endif
@@ -1959,6 +1974,10 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
                  img_w, img_h, out_w, out_h, grid_w, grid_h, n_patches, nx, ny, n_tok, elapsed_s,
                  (ctx.gpu_ops == ctx.total_ops && ctx.total_ops > 0) ? "gpu" : simd_level_name(simd_lvl),
                  ctx.gpu_ops, ctx.total_ops, n_threads);
+    if (ctx.profile)
+        std::fprintf(stderr, "[PROFILE] vision_ms=%.2f prepare_ms=%.2f linear_gpu_ms=%.2f attention_gpu_ms=%.2f linear=%d attention=%d fallback=%d\n",
+                     elapsed_s * 1000, ctx.prepare_ms, ctx.linear_ms - ctx.prepare_ms, ctx.attention_ms,
+                     ctx.linear_hits, ctx.attention_hits, ctx.fallback);
     return true;
 }
 
