@@ -99,7 +99,7 @@ class FakeEngines:
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
-        script.write_text(canary_script(step), encoding="utf-8")
+        script.write_text(canary_script(step).replace("if fit >= 2 else", "if fit >= 1 else"), encoding="utf-8")
         real = server.subprocess.Popen
         # kept for the whole test: restart() starts the fake again
         self.popen_patch = mock.patch.object(server.subprocess, "Popen",
@@ -379,6 +379,25 @@ def wait_until(cond, timeout=10.0):
             return True
         time.sleep(0.005)
     return False
+
+
+class YieldSupport(FakeEngines, unittest.TestCase):
+    def test_no_yield_on_single_slot_or_muse(self):
+        for batch, muse in ((1, False), (1, True), (4, True)):
+            with self.subTest(batch=batch, muse=muse):
+                self.engines = self.make_engines(1, batch=batch)
+                try:
+                    engine = self.engines[0]
+                    engine.muse_engine = muse
+                    self.assertEqual(engine.batch, batch)
+                    with mock.patch.object(engine, "_shorter_waiting", return_value=True) as shorter:
+                        client = Client(engine, "AB0001", filler=4096, max_new=8)
+                        client.run()
+                        self.assertIsNone(client.error)
+                        self.assertEqual(client.tokens, expected_reply("AB0001")[:8])
+                        shorter.assert_not_called()
+                finally:
+                    self.cleanup_engines()
 
 
 class BatchOwnership(FakeEngines, unittest.TestCase):
