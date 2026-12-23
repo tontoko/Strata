@@ -9,7 +9,7 @@ sampling at 20 ms cannot guarantee detection of sub-sample peaks.
 From engine/src/glimmer with TMPDIR on disk, run
 `python3 -B probes/clean_bench.py --check-only`, then
 `systemd-run --user --scope -p MemorySwapMax=0 python3 -B probes/clean_bench.py`. Repeat with `--tokens 16384` for long prefill.
-The reference is the sibling non-dev binary. Logs, hashes, jobs, TF files
+Both arms use the same v0239 binary with different settings. Logs, hashes, jobs, TF files
 and screen.json stay in a new directory under TMPDIR. An error aborts the run.
 A parity mismatch returns nonzero after the matrix.
 
@@ -21,8 +21,8 @@ A parity mismatch returns nonzero after the matrix.
   GLIMMER_IQ_REPACK_RESERVE_MIB applies only to discrete GPUs (minimum 512).
 * C varies draft width and suffix policy on both devices.
 * D compares Halo GPU vision with two distinct PNG hashes for identical pixels.
-  GLIMMER_VISION_CACHE_MIB limits HIP weight bytes (default 4096 MiB).
-  GLIMMER_VISION_WMMA=1 rounds activations to BF16 and can change outputs.
+  This is a C1 repeatability check with automatic upstream memory management.
+  The old WMMA and cache-limit options no longer apply.
   GLIMMER_PROFILE enables host elapsed times including transfers and waits.
 
 The screening rule requires three repeats, exact TF top-64 and LSE bytes
