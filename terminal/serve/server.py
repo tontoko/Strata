@@ -8769,12 +8769,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
 
 # ------------------------------------------------------------------------------------------------ HTTP
-CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
+CHUNKED_BODY_MAX = 128 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
 
 
 def body_limit() -> int:
-    """The most a request body may hold, in bytes (read into memory): 256 MiB, which is a million-token conversation
-    with room to spare; STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
+    """The most a request body may hold, in bytes (read into memory): 128 MiB by default.
+    STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
     answered 413 before it is read (a Content-Length of 10 TB used to be read until the client gave up)."""
     try:
         mib = int(os.environ.get("STRATA_MAX_BODY_MIB", "0"))
