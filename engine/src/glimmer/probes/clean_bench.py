@@ -60,13 +60,12 @@ def text_result(out):
     return gen
 
 
-def vision_result(out, wmma, dev):
+def vision_result(out, dev):
     log = (out / "stderr").read_text()
     times = re.findall(r"vision_ms=([\d.]+).*?linear=(\d+) attention=(\d+) fallback=(\d+)", log)
     if dev:
         require(len(times) == 2 and all(int(l) and int(a) and int(f) == 0 for _, l, a, f in times),
                 "missing vision profile or CPU fallback")
-        require(("dispatch=rdna_bf16_wmma" in log) == wmma, "wrong vision dispatch")
     hashes = []
     for p in (out / "cache").rglob("*.ncimg"):
         raw = p.read_bytes()
@@ -86,7 +85,7 @@ def run(root, gpu, name, parallel, dev, extra, flags):
     rx = gpu == "rx9070"
     out = root / name
     out.mkdir()
-    binary = ROOT / (f"build-v0238-glimmer-{gpu}" + ("-dev" if dev else "")) / "strata-glimmer"
+    binary = ROOT / f"build-v0239-glimmer-{gpu}" / "strata-glimmer"
     cmd = [binary, "--model", MODELS / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
            "--draft", MODELS / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
            "--ctx", "131072" if rx else "262144", "--parallel", str(parallel),
@@ -139,7 +138,7 @@ def run(root, gpu, name, parallel, dev, extra, flags):
             require(proc.returncode == 0, f"failed: {out}")
     elapsed = time.monotonic() - start
     if vision:
-        result = vision_result(out, flags.get("GLIMMER_VISION_WMMA") == "1", dev)
+        result = vision_result(out, dev)
     else:
         result = text_result(out)
         log = (out / "stderr").read_text()
@@ -166,7 +165,7 @@ def cases(rx):
     yield "C", 1, [(f"k{k}s{s}", ["--draft-k", str(k), "--suffix", str(s)], {})
                    for k, s in ((4, 1), (8, 1), (15, 1), (8, 0))]
     if not rx:
-        yield "D", 4, [("tiled", [], {}), ("wmma", [], {"GLIMMER_VISION_WMMA": "1"})]
+        yield "D", 1, [("repeat", [], {})]
 
 
 def screen(group, reference, samples):
@@ -181,7 +180,7 @@ def screen(group, reference, samples):
         parity = False
     gain = statistics.median(map(metric, reference)) / statistics.median(map(metric, samples))
     return dict(parity=parity, speedup=gain,
-                candidate=parity and len(reference) >= 3 and gain >= 1.05)
+                candidate=group != "D" and parity and len(reference) >= 3 and gain >= 1.05)
 
 
 def main():
@@ -195,7 +194,7 @@ def main():
     os.environ["TMPDIR"] = str(TMP)
     gpus = ["rx9070", "halo"] if args.gpu == "both" else [args.gpu]
     for gpu in gpus:
-        audit(ROOT / f"build-v0238-glimmer-{gpu}-dev/strata-glimmer",
+        audit(ROOT / f"build-v0239-glimmer-{gpu}/strata-glimmer",
               "gfx1201" if gpu == "rx9070" else "gfx1151")
         idle(gpu == "rx9070")
     if args.check_only:
