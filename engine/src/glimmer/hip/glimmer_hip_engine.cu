@@ -1031,7 +1031,7 @@ struct GlimmerEngine::Impl {
           prof_ops(opts.profile_ops ||
                    (std::getenv("GLIMMER_PROFILE_OPS") != nullptr &&
                     std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0)),
-          prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") != nullptr)) {
+          prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") && std::strcmp(std::getenv("GLIMMER_PROFILE"), "1") == 0)) {
 
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
@@ -1784,6 +1784,8 @@ struct GlimmerEngine::Impl {
         rt_info.swa_kv_name = kv_mode_name(swa_kv_mode);
         rt_info.batch_slots = parallel_slots;
         rt_info.max_context = max_ctx;
+        if (prof_rounds) std::fprintf(stderr, "[glimmer] paged=%d effective_prefill_chunk=%d batch_swa_cap=%d\n",
+                     int(paged_batch_active), solo_prefill_chunk_cap(), paged_batch_active ? batch_swa_cap : 0);
         rt_info.swa_ring_cap = paged_batch_active ? batch_swa_cap : target_swa_ring_cap;
         rt_info.draft_ring_cap = draft_kv_ring_cap;
         rt_info.cpu_ffn_layers_split = cpu_ffn_layers_split;
@@ -3975,6 +3977,7 @@ struct GlimmerEngine::Impl {
 
     bool forward_paged_tokens_slot(int slot, const int32_t* token_ids, int T, int pos0,
                                    LogitMode logit_mode, bool capture_taps, std::string& err) {
+        if (prof_rounds) std::fprintf(stderr, "[PROFILE] paged_tokens slot=%d pos=%d rows=%d\n", slot, pos0, T);
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
@@ -4405,6 +4408,7 @@ struct GlimmerEngine::Impl {
         if (B_run == 0) return !out_steps.empty();
 
         const int B_exec = batch_bucket(B_run);
+        if (prof_rounds) std::fprintf(stderr, "[PROFILE] batch active=%d bucket=%d\n", B_run, B_exec);
         const int exec_bidx = batch_bucket_idx(B_exec);
         for (int i = B_run; i < B_exec; ++i) {
             h_slot_ids.get()[i] = -1;
