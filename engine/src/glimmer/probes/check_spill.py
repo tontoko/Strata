@@ -42,7 +42,7 @@ def audit(path, arch):
             raise ValueError("missing " + arch)
     if not rows:
         raise ValueError("no kernels found")
-    bad = [r for r in rows if r[0] or r[1]]
+    bad = [r for r in rows if r[0] or r[1] or r[2]]
     print(json.dumps(dict(arch=arch, sha256=hashlib.sha256(data).hexdigest(),
                           kernels=len(rows), maxima=dict(zip(fields, map(max, zip(*rows)))),
                           spills=bad)))
