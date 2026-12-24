@@ -2903,7 +2903,6 @@ class StrataEngine:
                         nonlocal asked
                         if (can_byield and not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
-                                self._shorter_waiting(len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
