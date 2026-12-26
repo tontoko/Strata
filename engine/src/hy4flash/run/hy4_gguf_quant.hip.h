@@ -1006,6 +1006,9 @@ inline void dequant_gguf_kvb(hipStream_t s, int kb_fmt, const void* Wkb, int vb_
         default: fprintf(stderr, "dequant_gguf_kvb kb_fmt=%d\n", kb_fmt); exit(2);
     }
     switch (vb_fmt) {
+        case FMT_G_Q3_K: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_Q3_K>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
+        case FMT_G_Q4_K: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_Q4_K>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
+        case FMT_G_Q6_K: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_Q6_K>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
         case FMT_G_Q8_0: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_Q8_0>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
         case FMT_G_BF16: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_BF16>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
         case FMT_G_F16:  hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_F16>),  dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
@@ -1169,6 +1172,9 @@ inline void launch_mla_vup_dec_gguf_t(hipStream_t s, const void* Wvb, const __ha
 
 inline void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* Wvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
     switch (fmt) {
+        case FMT_G_Q3_K: launch_mla_vup_dec_gguf_t<FMT_G_Q3_K>(s, Wvb, ctx, gate, o, M, NH); break;
+        case FMT_G_Q4_K: launch_mla_vup_dec_gguf_t<FMT_G_Q4_K>(s, Wvb, ctx, gate, o, M, NH); break;
+        case FMT_G_Q6_K: launch_mla_vup_dec_gguf_t<FMT_G_Q6_K>(s, Wvb, ctx, gate, o, M, NH); break;
         case FMT_G_Q8_0: launch_mla_vup_dec_gguf_t<FMT_G_Q8_0>(s, Wvb, ctx, gate, o, M, NH); break;
         case FMT_G_BF16: launch_mla_vup_dec_gguf_t<FMT_G_BF16>(s, Wvb, ctx, gate, o, M, NH); break;
         case FMT_G_F16:  launch_mla_vup_dec_gguf_t<FMT_G_F16>(s, Wvb, ctx, gate, o, M, NH); break;
@@ -1876,6 +1882,9 @@ inline void dfly_cand_score_gguf(hipStream_t s, int fmt, const void* W, int K, c
                                   const __half* h, float* score, int N, float scale = 1.0f, bool add_to_existing = false) {
     dim3 g((N + 7) / 8);
     switch (fmt) {
+        case FMT_G_Q3_K: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_Q3_K>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
+        case FMT_G_Q4_K: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_Q4_K>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
+        case FMT_G_Q6_K: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_Q6_K>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
         case FMT_G_Q8_0: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_Q8_0>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
         case FMT_G_BF16: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_BF16>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
         case FMT_G_F16:  hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_F16>),  g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
