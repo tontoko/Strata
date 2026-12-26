@@ -36,11 +36,14 @@ static_assert(sizeof(ExpertDev) == 16, "ExpertDev");
 
 inline size_t moe_align(size_t x) { return (x + 255) & ~(size_t)255; }
 inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_E) + 1; }
-// workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[M128] | wl128_ty[M128] | h2[P][1536] (half) | y[P][1536] (float),  P = M*16
+// GGUF reuses the 128-tile list for BM=32. Sum ceil(count/32) <= P/32 + active.
+inline int moe_max32(int P) { return (P >> 5) + std::min(P, int(MOE_E)); }
+inline size_t moe_tile_capacity(int P) { return std::max(moe_max128(P), moe_max32(P)); }
+// workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[tiles] | wl128_ty[tiles] | h2[P][1536] (half) | y[P][1536] (float),  P = M*16
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
-    const size_t m128 = (size_t)moe_max128((int)P);
-    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
+    const size_t tiles = moe_tile_capacity((int)P);
+    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(tiles * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
 }
 
 namespace skd {
@@ -48,7 +51,7 @@ namespace skd {
 // ---------------------------------------------------------------- routing (single block, counting sort by expert + compact tile worklists)
 __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__ ex, const int32_t* __restrict__ idx, int P, int* __restrict__ cnt, int* __restrict__ off, int* __restrict__ pairs,
                                                     int* __restrict__ active, int* __restrict__ nact, int* __restrict__ wcnt, int* __restrict__ wl16, int* __restrict__ wl32,
-                                                    int* __restrict__ wl64, int* __restrict__ wl128_e, int* __restrict__ wl128_ty) {
+                                                    int* __restrict__ wl64, int* __restrict__ wl128_e, int* __restrict__ wl128_ty, bool gguf_pf) {
     __shared__ int c[512], sc[512], fl[512], fill[512];
     const int t = threadIdx.x;
     c[t] = 0;
@@ -91,7 +94,7 @@ __global__ void __launch_bounds__(512) k_moe_route(const ExpertDev* __restrict__
     const int b16 = (cv > 0 && cv <= 16) ? 1 : 0;
     const int b32 = P <= 256 ? (cv == 1 ? 1 : 0) : ((cv > 16 && cv <= 32) ? 1 : 0);
     const int b64 = P <= 256 ? (cv > 1 ? 1 : 0) : ((cv > 32 && cv <= 64) ? 1 : 0);
-    const int b128 = (cv > 64) ? ((cv + 127) >> 7) : 0;
+    const int b128 = gguf_pf ? ((cv + 31) >> 5) : (cv > 64 ? ((cv + 127) >> 7) : 0);
     c[t] = b16;
     sc[t] = b32;
     fl[t] = b64;
@@ -1436,10 +1439,10 @@ inline MoeWs moe_ws_split(void* ws, int P) {
     w += moe_align(sizeof(int) * 3596);
     s.pairs = (int*)w;
     w += moe_align((size_t)P * 4);
-    const size_t m128 = (size_t)moe_max128(P);
+    const size_t tiles = moe_tile_capacity(P);
     s.wl128_e = (int*)w;
-    s.wl128_ty = s.wl128_e + m128;
-    w += moe_align(m128 * 8);
+    s.wl128_ty = s.wl128_e + tiles;
+    w += moe_align(tiles * 8);
     s.h2 = (__half*)w;
     w += moe_align((size_t)P * MOE_D * 2);
     s.y = (float*)w;
@@ -1480,6 +1483,9 @@ inline int& moe_dec_max_m() {
     static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
     return v;
 }
+inline int gguf_dec_limit() {
+    return std::min(HY4_MOE_DEC_MAXM, gq::arch_tuning(gq::hip_device_arch()).moe_dec_max_m);
+}
 inline int& moe_gguf_mode() {
     static int v = 0;
     return v;
@@ -1500,35 +1506,44 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         const int P = M * MOE_TOPK;
         const skd::MoeWs w = skd::moe_ws_split(ws, P);
         const int eb = P < MOE_E ? P : MOE_E;
-        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
-        const gq::HipArch arch = gq::hip_device_arch();
-        const gq::ArchTuning tun = gq::arch_tuning(arch);
-        const int dec_lim = std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m);
-        if (M <= dec_lim && M <= 16) {
+        if (z_out && slot_rec && M == 1 && !skd::moe_has_cpu() && !accum) {
+            const auto* rec = (const uint8_t*)slot_rec;
+            hipLaunchKernelGGL(gq::k_moe_gu_gguf_dec1, dim3(MOE_D / 8, MOE_TOPK), dim3(256), 0, s, sec4_base, rec, z, w.h2, z_f32);
+            hipLaunchKernelGGL(gq::k_moe_dn_gguf_dec1, dim3(MOE_D / 16, MOE_TOPK), dim3(256), 0, s, sec4_base, rec, topk_w, w.h2, w.y, z_out, z_out_h, (unsigned*)w.fill);
+            return;
+        }
+        const int dec_lim = skd::gguf_dec_limit();
+        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty, M > dec_lim);
+        if (M <= dec_lim) {
+            const auto* ex = (const uint8_t*)experts;
+            hipLaunchKernelGGL(gq::k_moe_gu_gguf_dec1_wl, dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, ex, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32);
+            hipLaunchKernelGGL(gq::k_moe_dn_gguf_dec1_wl, dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, ex, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
+            const int multi = P / 2;
 #define HY4_GGUF_DEC(MT)                                                                                                                                      \
-    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
-    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
-            if (M <= 1)      { HY4_GGUF_DEC(1); }
-            else if (M <= 2) { HY4_GGUF_DEC(2); }
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, multi), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, multi), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, w.y)
+            if (M <= 2) { HY4_GGUF_DEC(2); }
             else if (M <= 4) { HY4_GGUF_DEC(4); }
             else if (M <= 8) { HY4_GGUF_DEC(8); }
+#if !HY4_CUDA
             else             { HY4_GGUF_DEC(16); }
+#endif
 #undef HY4_GGUF_DEC
         } else {
-            const int mtiles = (M + 31) / 32;
-            const dim3 gpf(MOE_D / 64, eb, mtiles);
+            const dim3 gpf(MOE_D / 64, moe_max32(P));
 #if !HY4_CUDA
+            const auto tun = gq::arch_tuning(gq::hip_device_arch());
             if (tun.use_wmma_g12) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
             } else if (tun.use_wmma_g11) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
             } else
 #endif
             {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.wl128_e, w.wl128_ty, w.wcnt + 3, w.h2, w.y);
             }
         }
         if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
@@ -1549,7 +1564,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         return;
     }
     // k_moe_reduce skips CPU experts via ex[e].pad, so w.y does not need a full memset
-    hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+    hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty, false);
     if (M <= skd::moe_dec_max_m() && M <= HY4_MOE_DEC_MAXM) {
         // Experts with cnt == 1 run the fast raw-load-pipelined 1-token kernels (3 KB LDS, ~223 GB/s);
         // experts with cnt >= 2 run k_moe_*_dec<MT> on the compact wlm list (wl64 / wcnt+2). Bit-identical to M=1!

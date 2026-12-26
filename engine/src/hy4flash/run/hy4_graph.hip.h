@@ -1342,12 +1342,39 @@ public:
         fprintf(stderr, "  TOTAL %.3f ms\n", tot / steps);
         pacc.clear();
     }
+#if HY4_MMA && !HY4_CUDA
+    // Separate from F1/F2: these may hold live projections. Only prefill (outside decode capture).
+    struct W16Scratch {
+        __half* ptr = nullptr;
+        bool attempted = false;
+        ~W16Scratch() { if (ptr) (void)hipFree(ptr); }
+    } gguf_w16;
+#endif
     void lin(const std::string& name, const __half* X, float* Y, int M, __half* w16 = nullptr) {
         const TInfo& t = ti(name);
         size_t dot = name.rfind('.', name.rfind('.') - 1);
         PS _p(this, std::string("lin ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
         (void)dot;
 #if HY4_MMA && !HY4_CUDA
+        static const bool gguf_enabled = !getenv("HY4_NO_W16") &&
+            (!getenv("HY4_GGUF_W16") || strcmp(getenv("HY4_GGUF_W16"), "0") != 0);
+        constexpr size_t cap = 96ull << 20;
+        if (gguf_enabled && g.is_gguf && M >= 128 && is_gguf_fmt(t.fmt) &&
+            t.cols() % 32 == 0 && t.cols() % gguf_block_elems(t.fmt) == 0 &&
+            (size_t)t.rows() * t.cols() <= cap / sizeof(__half) &&
+            gq::hip_device_arch() == gq::HipArch::Rdna35) {
+            if (!gguf_w16.attempted) {
+                gguf_w16.attempted = true;
+                if (hipMalloc((void**)&gguf_w16.ptr, cap) != hipSuccess) {
+                    gguf_w16.ptr = nullptr;
+                    (void)hipGetLastError();
+                }
+            }
+            if (gguf_w16.ptr) {
+                gq::linear_h_gguf(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, gguf_w16.ptr);
+                return;
+            }
+        }
         static const bool allow_w16 = !getenv("HY4_NO_W16") && skd::is_gfx12_device();
         // On RDNA4 (gfx12), dequant S_K -> FP16 once when the FP16 weight fits in the 64 MB Infinity Cache (<= 48 MiB)
         if (allow_w16 && w16 && M >= 256 && !is_gguf_fmt(t.fmt) && t.fmt != FMT_F32 && t.fmt != FMT_Q8ROW && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
@@ -1380,18 +1407,20 @@ public:
 #endif
         return true;
     }
+    bool nof_rows(int T) const {
+        return g.is_gguf ? T <= 8 && T <= skd::gguf_dec_limit() : T <= 4;
+    }
     void tune_init() {
         const char* e = getenv("HY4_TUNE");
         tune = e ? atoi(e) : TUNE_DEFAULT;
         if (tune == 0) return;
+        slot_rec = dalloc<ExpertDev>(16);
+        HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
         if (g.is_gguf) {
-            // GGUF weights use dedicated GGUF decode/prefill kernels (not S_K LinMulti / S_K TN_ROUTE).
-            tune &= ~(TN_ROUTE | TN_ENG);
+            tune &= ~TN_ENG;
             fprintf(stderr, "[tune] GGUF mode: HY4_TUNE=%d (arch=%s)\n", tune, gq::hip_arch_label(gq::hip_device_arch()));
             return;
         }
-        slot_rec = dalloc<ExpertDev>(16);
-        HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
         if (engram_ready && emeta.layers.size() >= 4) {
             for (int mo = 0; mo < 4; ++mo) {
                 const std::string p = L(emeta.layers[mo]) + ".engram_layer";
@@ -2803,7 +2832,7 @@ public:
                 else hipLaunchKernelGGL(k_f32_gemm, dim3(8, (T + 63) / 64), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
             }
             const bool expert_peers = has_expert_peers();
-            route_now = !g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !expert_peers;
+            route_now = (tune & TN_ROUTE) && T == 1 && !hyb && !expert_peers;
             {
                 PS _q(this, "router_topk");
                 const uint4* exl = route_now ? (const uint4*)(d_experts + (size_t)(il - 1) * 512) : nullptr;
@@ -2816,7 +2845,7 @@ public:
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
             if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
-            const bool nof = T <= 4 && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
+            const bool nof = nof_rows(T) && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
             if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr); }
             else {
             { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
@@ -3183,8 +3212,8 @@ public:
         key.score_grid = score_grid;
         key.dfly_cap = dfly_cap ? 1 : 0;
         const bool split_experts = has_expert_peers();
-        key.route_now = (!g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
-        key.nof = (T <= 4 && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
+        key.route_now = ((tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
+        key.nof = (nof_rows(T) && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
         key.kv_is_host = kv_is_host ? 1 : 0;
         key.kv_q8 = kv_q8 ? 1 : 0;
         key.slots_sparse = slots_sparse;
