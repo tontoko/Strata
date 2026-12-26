@@ -85,7 +85,7 @@ def run(root, gpu, name, parallel, dev, extra, flags):
     rx = gpu == "rx9070"
     out = root / name
     out.mkdir()
-    binary = ROOT / f"build-v0239-glimmer-{gpu}" / "strata-glimmer"
+    binary = ROOT / f"build-v0244-glimmer-{gpu}" / "strata-glimmer"
     cmd = [binary, "--model", MODELS / "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
            "--draft", MODELS / "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
            "--ctx", "131072" if rx else "262144", "--parallel", str(parallel),
@@ -194,7 +194,7 @@ def main():
     os.environ["TMPDIR"] = str(TMP)
     gpus = ["rx9070", "halo"] if args.gpu == "both" else [args.gpu]
     for gpu in gpus:
-        audit(ROOT / f"build-v0239-glimmer-{gpu}/strata-glimmer",
+        audit(ROOT / f"build-v0244-glimmer-{gpu}/strata-glimmer",
               "gfx1201" if gpu == "rx9070" else "gfx1151")
         idle(gpu == "rx9070")
     if args.check_only:
