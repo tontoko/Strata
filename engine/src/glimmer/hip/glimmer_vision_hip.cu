@@ -9,6 +9,8 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +203,32 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
     }
 }
 
+size_t stream_reserve_bytes() {
+#if defined(__linux__)
+    // Both vision entry points pin logical device zero. Fail conservatively.
+    static const size_t reserve = []() -> size_t {
+        int integrated = 0;
+        if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, 0) != hipSuccess)
+            (void)hipGetLastError();
+        else if (integrated)
+            return kStreamReserveBytes;
+
+        unsigned mib = 512;
+        if (const char* value = std::getenv("GLIMMER_VISION_RESERVE_MIB")) {
+            const auto end = value + std::strlen(value);
+            unsigned parsed = 0;
+            const auto result = std::from_chars(value, end, parsed);
+            if (result.ec == std::errc{} && result.ptr == end && parsed >= 512)
+                mib = parsed;
+        }
+        return size_t{mib} << 20;
+    }();
+    return reserve;
+#else
+    return kStreamReserveBytes;
+#endif
+}
+
 size_t query_free_vram() {
     size_t free_b = 0, total_b = 0;
     if (strata::glimmer::hip_compat::mem_get_info(&free_b, &total_b) != hipSuccess) {
@@ -286,6 +314,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
     std::lock_guard<std::mutex> lock(g_vis_mu);
     (void)hipSetDevice(0);
+    const size_t reserve = stream_reserve_bytes();
 
     const uint16_t* d_w = nullptr;
     auto wit = g_wcache.find(cache_key);
@@ -296,7 +325,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
         const size_t wn = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
         const size_t wbytes = wn * sizeof(uint16_t);
         const size_t free_b = query_free_vram();
-        if (!g_used_streaming && free_b >= wbytes + kPersistReserveBytes) {
+        if (!g_used_streaming && free_b >= wbytes + std::max(kPersistReserveBytes, reserve)) {
             uint16_t* d = nullptr;
             if (hipMalloc(&d, wbytes) == hipSuccess) {
                 if (hipMemcpy(d, w_bf16_host, wbytes, hipMemcpyHostToDevice) == hipSuccess) {
@@ -313,9 +342,9 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
         if (!d_w) {
             // Low-VRAM streaming mode: single reusable BF16 weight buffer (~28 MiB max), freed after encode.
             g_used_streaming = true;
-            if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
+            if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, reserve)) {
                 free_attn_scratch_locked();
-                if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
+                if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, reserve)) {
                     return false;
                 }
             }
@@ -332,8 +361,8 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     const size_t full_xy_bytes = static_cast<size_t>(T) * static_cast<size_t>(n_in + n_out) * sizeof(float);
     const size_t cur_xy_bytes = (g_xcap + g_ycap) * sizeof(float);
     const size_t free_b = query_free_vram();
-    const size_t avail_for_xy = (free_b + cur_xy_bytes > kStreamReserveBytes)
-                                    ? (free_b + cur_xy_bytes - kStreamReserveBytes)
+    const size_t avail_for_xy = (free_b + cur_xy_bytes > reserve)
+                                    ? (free_b + cur_xy_bytes - reserve)
                                     : 0u;
     if (full_xy_bytes > avail_for_xy || (g_used_streaming && full_xy_bytes > (96ull << 20))) {
         const size_t target_bytes = std::min(avail_for_xy, static_cast<size_t>(64ull << 20));
@@ -351,9 +380,9 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     if (xn_chunk > g_xcap) {
         g_staged_x = nullptr;
         g_staged_n = 0;
-        if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, kStreamReserveBytes)) return false;
+        if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, reserve)) return false;
     }
-    if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, kStreamReserveBytes)) return false;
+    if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, reserve)) return false;
 
     for (int t0 = 0; t0 < T; t0 += t_chunk) {
         const int cur_t = std::min(t_chunk, T - t0);
@@ -400,13 +429,14 @@ bool attention_heads(const float* q_host, const float* k_host,
     }
     std::lock_guard<std::mutex> lock(g_vis_mu);
     (void)hipSetDevice(0);
+    const size_t reserve = stream_reserve_bytes();
 
     const size_t full_n = static_cast<size_t>(P) * static_cast<size_t>(H);
     const size_t full_bytes = 4u * full_n * sizeof(float);
     const size_t cur_bytes = (g_qcap + g_kcap + g_vcap + g_ocap) * sizeof(float);
     const size_t free_b = query_free_vram();
-    const size_t avail = (free_b + cur_bytes > kStreamReserveBytes)
-                             ? (free_b + cur_bytes - kStreamReserveBytes)
+    const size_t avail = (free_b + cur_bytes > reserve)
+                             ? (free_b + cur_bytes - reserve)
                              : 0u;
 
     int heads_chunk = n_head;
@@ -416,8 +446,8 @@ bool attention_heads(const float* q_host, const float* k_host,
         if (avail_retry < per_head_bytes) {
             free_gemm_scratch_locked();
             const size_t free2 = query_free_vram();
-            avail_retry = (free2 + cur_bytes > kStreamReserveBytes)
-                              ? (free2 + cur_bytes - kStreamReserveBytes)
+            avail_retry = (free2 + cur_bytes > reserve)
+                              ? (free2 + cur_bytes - reserve)
                               : 0u;
         }
         if (avail_retry < per_head_bytes) return false;
@@ -429,10 +459,10 @@ bool attention_heads(const float* q_host, const float* k_host,
     constexpr int kPerBlock = kThreads / LQ;
 
     if (heads_chunk == n_head) {
-        if (!grow_f32_buf(g_qd, g_qcap, full_n, kStreamReserveBytes) ||
-            !grow_f32_buf(g_kd, g_kcap, full_n, kStreamReserveBytes) ||
-            !grow_f32_buf(g_vd, g_vcap, full_n, kStreamReserveBytes) ||
-            !grow_f32_buf(g_od, g_ocap, full_n, kStreamReserveBytes)) {
+        if (!grow_f32_buf(g_qd, g_qcap, full_n, reserve) ||
+            !grow_f32_buf(g_kd, g_kcap, full_n, reserve) ||
+            !grow_f32_buf(g_vd, g_vcap, full_n, reserve) ||
+            !grow_f32_buf(g_od, g_ocap, full_n, reserve)) {
             return false;
         }
         if (hipMemcpy(g_qd, q_host, full_n * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
@@ -455,10 +485,10 @@ bool attention_heads(const float* q_host, const float* k_host,
     g_used_streaming = true;
     const size_t chunk_h = static_cast<size_t>(heads_chunk) * static_cast<size_t>(D);
     const size_t chunk_n = static_cast<size_t>(P) * chunk_h;
-    if (!grow_f32_buf(g_qd, g_qcap, chunk_n, kStreamReserveBytes) ||
-        !grow_f32_buf(g_kd, g_kcap, chunk_n, kStreamReserveBytes) ||
-        !grow_f32_buf(g_vd, g_vcap, chunk_n, kStreamReserveBytes) ||
-        !grow_f32_buf(g_od, g_ocap, chunk_n, kStreamReserveBytes)) {
+    if (!grow_f32_buf(g_qd, g_qcap, chunk_n, reserve) ||
+        !grow_f32_buf(g_kd, g_kcap, chunk_n, reserve) ||
+        !grow_f32_buf(g_vd, g_vcap, chunk_n, reserve) ||
+        !grow_f32_buf(g_od, g_ocap, chunk_n, reserve)) {
         return false;
     }
     std::vector<float> hq(chunk_n), hk(chunk_n), hv(chunk_n), ho(chunk_n);
