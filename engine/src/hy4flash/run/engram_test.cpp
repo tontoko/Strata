@@ -290,6 +290,57 @@ static void test_prefill(const Args& a, const EngramMeta& m, const std::vector<u
     }
 }
 
+// --run pages --shard <raw fixture of at least 8193 pages>. Exercise the
+// production fetcher without model manifests, large shards or benchmarks.
+namespace hy4 {
+struct EngramTestFixture {
+    static int pages(const std::string& path) {
+        std::vector<uint8_t> raw(8193 * ENGRAM_PAGE);
+        FILE* file = std::fopen(path.c_str(), "rb");
+        if (!file) return 2;
+        const auto bytes = std::fread(raw.data(), 1, raw.size(), file);
+        std::fclose(file);
+        if (bytes != raw.size()) return 2;
+
+        EngramIO io;
+        std::string err;
+        for (bool fp8 : {true, false}) {
+            if (!io.pf_.open_buffered(path, err)) { printf("%s\n", err.c_str()); return 1; }
+            io.open_ = true;
+            io.fp8_gguf_ = fp8;
+            io.row_bytes_ = fp8 ? ENGRAM_ROW_BYTES_FP8 : ENGRAM_ROW_BYTES;
+            io.total_pages_ = bytes / ENGRAM_PAGE;
+            io.total_rows_ = bytes / io.row_bytes_;
+            for (size_t count : {1, 512, 513, 8193, 8193, 513, 512, 1}) {
+                std::vector<uint64_t> ids;
+                for (size_t i = count; i-- > 0;)
+                    ids.push_back(fp8 ? (i * ENGRAM_PAGE + ENGRAM_ROW_BYTES_FP8 - 1) / ENGRAM_ROW_BYTES_FP8
+                                      : i * ENGRAM_ROWS_PER_PAGE);
+                if (fp8 && count > 2) ids.insert(ids.end(), {42, 85, 42}); // straddles and duplicate
+                // Exercise the parallel legacy classifier followed by small serial fetches.
+                if (!fp8 && count == 8193)
+                    for (size_t i = 0; i < 2 * count; ++i) ids.push_back((i % count) * ENGRAM_ROWS_PER_PAGE);
+                std::vector<uint8_t> out(ids.size() * io.row_bytes_);
+                if (!io.fetch_raw(ids.data(), ids.size(), out.data(), err)) {
+                    printf("fetch failed: %s\n", err.c_str());
+                    return 1;
+                }
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const size_t off = fp8 ? ids[i] * ENGRAM_ROW_BYTES_FP8
+                                          : (ids[i] / ENGRAM_ROWS_PER_PAGE) * ENGRAM_PAGE;
+                    CHECK(std::memcmp(out.data() + i * io.row_bytes_, raw.data() + off, io.row_bytes_) == 0,
+                          "fp8=%d pages=%zu row=%zu", fp8, count, i);
+                    if (g_fail) return 1;
+                }
+            }
+            io.close();
+            printf("%s byte parity PASS (1, 512, 513, 8193 pages and reverse)\n", fp8 ? "FP8" : "Q8");
+        }
+        return 0;
+    }
+};
+} // namespace hy4
+
 int main(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -305,6 +356,7 @@ int main(int argc, char** argv) {
         else if (k == "--bench-pages") a.bench_pages = atoi(nx().c_str());
         else if (k == "--bench-ext") a.bench_ext = true;
     }
+    if (a.run == "pages") return EngramTestFixture::pages(a.shard);
     if (a.sq64.empty() || a.shard.empty()) { printf("usage: engram_test --sq64 X --shard Y ...\n"); return 2; }
     std::string err;
     EngramMeta m;

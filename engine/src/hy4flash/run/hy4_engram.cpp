@@ -63,7 +63,7 @@ void parallel_for_chunks(size_t n, int nt, F&& f) {  // f(tid, begin, end)
     for (auto& x : th) x.join();
 }
 
-// Persistent helper threads for small page-read batches (a decode step reads ~50 random pages, ~4 times per second per token: spawning threads for them cost more than the reads).
+// Persistent helper threads for all page-read batches (a decode step reads ~50 random pages, ~4 times per second per token: spawning threads for them cost more than the reads).
 // run(n, fn): fn() runs on n-1 pool threads and on the caller; returns when all are done. Never destroyed (the threads die with the process).
 struct HelperPool {
     std::mutex m;
@@ -86,6 +86,7 @@ struct HelperPool {
         }
     }
     void run(int n, const std::function<void()>& fn) {
+        n = std::min(n, 64);  // bound persistent threads even for high queue depths
         if (n <= 1) { fn(); return; }
         std::lock_guard<std::mutex> serial(run_mu);
         {
@@ -609,13 +610,8 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     if (few_pages) {
         nt = (int)std::min<size_t>((size_t)threads, (n + 5) / 6);  // ~6 pages per thread
         qd = (int)std::min<size_t>((size_t)qd, (n + (size_t)nt - 1) / (size_t)nt);
-        helper_pool().run(nt, std::function<void()>(worker));
-    } else {
-        std::vector<std::thread> th;
-        for (int t = 1; t < nt; ++t) th.emplace_back(worker);
-        worker();
-        for (auto& t : th) t.join();
     }
+    helper_pool().run(nt, worker);
     if (bad.load()) { err = first_err; return false; }
     return true;
 }
@@ -713,24 +709,41 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
             }
         }
     };
-    if (n <= 512) {
-        helper_pool().run(nt, std::function<void()>(worker));
-    } else {
-        std::vector<std::thread> th;
-        for (int t = 1; t < nt; ++t) th.emplace_back(worker);
-        worker();
-        for (auto& t : th) t.join();
-    }
+    helper_pool().run(nt, worker);
     if (bad.load()) { err = first_err; return false; }
     return true;
 }
 #endif
 
 // ---------------------------------------------------------------- EngramIO
+struct EngramIO::Scratch {
+    struct Fp8Miss { uint64_t row_id; size_t out_idx; uint64_t p0; uint16_t off0; bool straddle; };
+    std::vector<Fp8Miss> fp8;
+    std::vector<std::vector<uint64_t>> misses;
+    std::vector<uint64_t> pages, window, keys;
+    std::vector<size_t> starts;
+
+    struct Buffer {
+        std::unique_ptr<uint8_t, decltype(&engram_aligned_free)> data{nullptr, engram_aligned_free};
+        size_t capacity = 0;
+        uint8_t* ensure(size_t pages) {
+            if (pages > capacity) {
+                auto* p = static_cast<uint8_t*>(engram_aligned_alloc(pages * ENGRAM_PAGE));
+                if (!p) return nullptr;
+                data.reset(p);
+                capacity = pages;
+            }
+            return data.get();
+        }
+    } buffers[2];
+};
+
 EngramIO::EngramIO() {}
 EngramIO::~EngramIO() { close(); }
 
 void EngramIO::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    scratch_.reset();
     pf_.close();
     open_ = false;
     fp8_gguf_ = false;
@@ -900,16 +913,21 @@ void EngramIO::lru_insert(uint64_t key, const uint8_t* raw) {
 }
 
 bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::string& err) {
-    if (!open_) { err = "EngramIO not open"; return false; }
     std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) { err = "EngramIO not open"; return false; }
     auto t_start = Clock::now();
     if (n == 0) return true;
     if (n >= (1ULL << 34)) { err = "fetch_raw: too many rows"; return false; }
 
+    if (!scratch_) scratch_ = std::make_unique<Scratch>();
+    auto& pages = scratch_->pages;
+    pages.clear();
+
     // GGUF Shard-2 FP8 E4M3(43) path: 96 B/row at data_start + row_id*96, 4 KiB page-coalesced & straddle-safe!
     if (fp8_gguf_) {
-        struct Fp8Miss { uint64_t row_id; size_t out_idx; uint64_t p0; uint16_t off0; bool straddle; };
-        std::vector<Fp8Miss> misses;
+        using Fp8Miss = Scratch::Fp8Miss;
+        auto& misses = scratch_->fp8;
+        misses.clear();
         misses.reserve(n);
         uint64_t n_lru = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -936,7 +954,6 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
         if (misses.empty()) { st_fetch_ns_ += ns_since(t_start); return true; }
 
         // Collect unique 4 KiB file pages across all misses (including straddle second pages)
-        std::vector<uint64_t> pages;
         pages.reserve(misses.size() * 2);
         for (const auto& m : misses) {
             pages.push_back(m.p0);
@@ -948,21 +965,19 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
         // Read all coalesced pages in parallel (Windows FILE_FLAG_OVERLAPPED / Linux pread)
         const size_t P = pages.size();
         const size_t B = 8192;
-        std::unordered_map<uint64_t, size_t> pmap;
-        pmap.reserve(P * 2);
-        for (size_t i = 0; i < P; ++i) pmap.emplace(pages[i], i);
-
-        // Sort misses by p0 so we can stream in batches when P > B without holding huge RAM
+        uint8_t* buf = scratch_->buffers[0].ensure(std::min(P, B));
+        if (!buf) { err = "fetch_raw(fp8): out of memory for page buffer"; return false; }
         if (P <= B) {
-            uint8_t* buf = (uint8_t*)engram_aligned_alloc(P * ENGRAM_PAGE);
-            if (!buf) { err = "fetch_raw(fp8): out of memory for page buffer"; return false; }
+            std::unordered_map<uint64_t, size_t> pmap;
+            pmap.reserve(P * 2);
+            for (size_t i = 0; i < P; ++i) pmap.emplace(pages[i], i);
             std::string ioerr;
             auto t0 = Clock::now();
             const bool ok = pf_.read_pages(pages.data(), P, buf, io_threads_, qd_, ioerr);
             st_io_ns_ += ns_since(t0);
             st_pages_ += P;
             st_bytes_ += P * ENGRAM_PAGE;
-            if (!ok) { engram_aligned_free(buf); err = "fetch_raw(fp8): " + ioerr; return false; }
+            if (!ok) { err = "fetch_raw(fp8): " + ioerr; return false; }
             for (const auto& m : misses) {
                 uint8_t* dst = out + m.out_idx * ENGRAM_ROW_BYTES_FP8;
                 const uint8_t* pg0 = buf + pmap[m.p0] * ENGRAM_PAGE;
@@ -976,16 +991,14 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 }
                 if (lru_cap_ && lru_find(m.row_id) < 0) lru_insert(m.row_id, dst);
             }
-            engram_aligned_free(buf);
         } else {
             // Large prefill batch (> 32 MiB unique pages): sort misses by p0 and read page windows of <= B pages
             std::sort(misses.begin(), misses.end(), [](const Fp8Miss& a, const Fp8Miss& b) { return a.p0 < b.p0; });
-            uint8_t* buf = (uint8_t*)engram_aligned_alloc(B * ENGRAM_PAGE);
-            if (!buf) { err = "fetch_raw(fp8): out of memory for page buffer"; return false; }
+            auto& bp = scratch_->window;
+            bp.reserve(B);
             size_t mi = 0;
             while (mi < misses.size()) {
-                std::vector<uint64_t> bp;
-                bp.reserve(B);
+                bp.clear();
                 size_t mj = mi;
                 while (mj < misses.size()) {
                     const uint64_t p0 = misses[mj].p0;
@@ -1004,7 +1017,7 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 st_io_ns_ += ns_since(t0);
                 st_pages_ += bp.size();
                 st_bytes_ += bp.size() * ENGRAM_PAGE;
-                if (!ok) { engram_aligned_free(buf); err = "fetch_raw(fp8): " + ioerr; return false; }
+                if (!ok) { err = "fetch_raw(fp8): " + ioerr; return false; }
                 std::unordered_map<uint64_t, size_t> bpm;
                 bpm.reserve(bp.size() * 2);
                 for (size_t i = 0; i < bp.size(); ++i) bpm.emplace(bp[i], i);
@@ -1024,7 +1037,6 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 }
                 mi = mj;
             }
-            engram_aligned_free(buf);
         }
         st_fetch_ns_ += ns_since(t_start);
         return true;
@@ -1032,7 +1044,9 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     const uint64_t max_row = total_pages_ * ENGRAM_ROWS_PER_PAGE;
     int nt = cls_threads_ > 0 ? cls_threads_ : (int)std::min<unsigned>(12, std::max(1u, std::thread::hardware_concurrency()));
     if (n < 20000) nt = 1;
-    std::vector<std::vector<uint64_t>> miss((size_t)nt);
+    auto& miss = scratch_->misses;
+    if (miss.size() < (size_t)nt) miss.resize((size_t)nt);
+    for (auto& v : miss) v.clear();
     std::atomic<uint64_t> n_seed{0}, n_lru{0};
     std::atomic<bool> oob{false};
     parallel_for_chunks(n, nt, [&](int tid, size_t b, size_t e) {
@@ -1072,19 +1086,20 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     st_lookups_ += n;
     st_seed_ += n_seed.load();
     st_lru_ += n_lru.load();
-    std::vector<uint64_t> keys;
+    auto& keys = scratch_->keys;
+    keys.clear();
     {
         size_t tot = 0;
         for (auto& v : miss) tot += v.size();
         keys.reserve(tot);
-        for (auto& v : miss) { keys.insert(keys.end(), v.begin(), v.end()); std::vector<uint64_t>().swap(v); }
+        for (auto& v : miss) keys.insert(keys.end(), v.begin(), v.end());
     }
     st_miss_ += keys.size();
     if (keys.empty()) { st_fetch_ns_ += ns_since(t_start); return true; }
     std::sort(keys.begin(), keys.end());
     // distinct pages + start key index of each
-    std::vector<uint64_t> pages;
-    std::vector<size_t> kstart;
+    auto& kstart = scratch_->starts;
+    kstart.clear();
     for (size_t i = 0; i < keys.size(); ++i) {
         uint64_t pg = keys[i] >> 40;
         if (pages.empty() || pages.back() != pg) { pages.push_back(pg); kstart.push_back(i); }
@@ -1094,12 +1109,13 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     const size_t B = 8192;  // pages per batch = 32 MiB
     const uint64_t base_page = sec4_off_ / ENGRAM_PAGE;
     const size_t BA = std::min(P, B);  // small fetches (decode: ~64 pages) must not allocate two 32 MiB buffers
-    uint8_t* buf[2] = {(uint8_t*)engram_aligned_alloc(BA * ENGRAM_PAGE), (uint8_t*)engram_aligned_alloc(BA * ENGRAM_PAGE)};
-    if (!buf[0] || !buf[1]) { engram_aligned_free(buf[0]); engram_aligned_free(buf[1]); err = "fetch_raw: out of memory for page buffers"; return false; }
+    uint8_t* buf[2] = {scratch_->buffers[0].ensure(BA), P > B ? scratch_->buffers[1].ensure(BA) : nullptr};
+    if (!buf[0] || (P > B && !buf[1])) { err = "fetch_raw: out of memory for page buffers"; return false; }
     bool ok = true;
     std::string ioerr;
     auto read_batch = [&](size_t pb, size_t pe, uint8_t* dst) -> bool {
-        std::vector<uint64_t> fp(pe - pb);
+        auto& fp = scratch_->window;  // only one read_batch is in flight
+        fp.resize(pe - pb);
         for (size_t i = pb; i < pe; ++i) fp[i - pb] = base_page + pages[i];
         auto t0 = Clock::now();
         bool r = pf_.read_pages(fp.data(), fp.size(), dst, io_threads_, qd_, ioerr);
@@ -1135,8 +1151,6 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
         }
         if (fut.valid()) ok = fut.get();
     }
-    engram_aligned_free(buf[0]);
-    engram_aligned_free(buf[1]);
     st_fetch_ns_ += ns_since(t_start);
     if (!ok) { err = "fetch_raw: " + ioerr; return false; }
     return true;

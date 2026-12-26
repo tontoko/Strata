@@ -131,7 +131,9 @@ public:
     void set_io(int io_threads, int qd) { io_threads_ = io_threads; qd_ = qd; }
 
 private:
-    struct Impl;
+    friend struct EngramTestFixture;
+    struct Scratch;
+    std::unique_ptr<Scratch> scratch_;  // reused under mu_ until close()
     bool open_ = false;
     bool fp8_gguf_ = false;
     size_t row_bytes_ = ENGRAM_ROW_BYTES;
