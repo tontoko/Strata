@@ -370,7 +370,7 @@ struct DeviceWorkspace {
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     cudaStream_t stream = nullptr;
     cudaStream_t deq_stream = nullptr;
-    CudaEventGuard deq_entry, panel_ready[2], panel_consumed[2];
+    panels::EventRing<CudaEventGuard> deq_entry, panel_ready[2], panel_consumed[2];
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
@@ -2279,18 +2279,26 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(hipStreamIsCapturing(w.stream, &status));
                 overlap = status == hipStreamCaptureStatusNone;
             }
-            // HIP forbids overwriting a pending recording. A never-recorded
-            // event synchronizes immediately. Only wait on the prior generation,
-            // never on the current panel's producer before queuing its consumer.
-            auto record = [](cudaEvent_t event, cudaStream_t stream) {
-                GLIMMER_CUDA_CHECK(cudaEventSynchronize(event));
-                GLIMMER_CUDA_CHECK(cudaEventRecord(event, stream));
+            // Only recycle a generation once its recording has completed.
+            auto record = [](auto& ring, cudaStream_t stream) {
+                ring.record([&](cudaEvent_t event, bool reuse) {
+                    if (reuse) {
+                        const auto status = cudaEventQuery(event);
+                        if (status == cudaErrorNotReady) {
+                            (void)hipGetLastError();
+                            GLIMMER_CUDA_CHECK(cudaEventSynchronize(event));
+                        } else {
+                            GLIMMER_CUDA_CHECK(status);
+                        }
+                    }
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(event, stream));
+                });
             };
             const auto producer = overlap ? w.deq_stream : w.stream;
             try {
                 if (overlap) {
                     // Fence both panels against earlier serial projects and graph replays.
-                    record(w.deq_entry.get(), w.stream);
+                    record(w.deq_entry, w.stream);
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(producer, w.deq_entry.get(), 0));
                 }
                 for (int row0 = 0, ti = 0; row0 < N; ++ti) {
@@ -2306,7 +2314,7 @@ struct GlimmerEngine::Impl {
                     }
                     if (overlap) {
                         // The final ready wait also joins all producer work back to main.
-                        record(w.panel_ready[slot].get(), producer);
+                        record(w.panel_ready[slot], producer);
                         GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.panel_ready[slot].get(), 0));
                     }
                     if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
@@ -2314,7 +2322,7 @@ struct GlimmerEngine::Impl {
                     }
                     row0 += tile_n;
                     if (overlap && N - row0 > max_tile_rows) {
-                        record(w.panel_consumed[slot].get(), w.stream);
+                        record(w.panel_consumed[slot], w.stream);
                     }
                 }
             } catch (...) {

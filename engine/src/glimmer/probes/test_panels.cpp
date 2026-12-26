@@ -13,7 +13,30 @@ template<class F> void rejects(F f) {
     assert(false);
 }
 
+struct MockEvent {
+    int value = 0;
+    void create(int, unsigned) { static int id = 0; value = ++id; }
+    void reset() { value = 0; }
+    int get() const { return value; }
+};
+
 int main() {
+    EventRing<MockEvent, 3> ring;
+    ring.create(0, 0);
+    for (int i = 0; i < 10; ++i) {
+        if (i == 3) {
+            rejects([&] { ring.record([](int, bool) { throw std::invalid_argument("record"); }); });
+            assert(ring.get() == 3);
+        }
+        ring.record([&](int id, bool reuse) {
+            assert(id == 1 + i % 3 && reuse == (i >= 3));
+        });
+        assert(ring.get() == 1 + i % 3);
+    }
+    ring.reset();
+    ring.create(0, 0);
+    ring.record([](int id, bool reuse) { assert(id == 4 && !reuse); });
+
     constexpr std::size_t mib = 1u << 20;
     for (auto n : {32, 96, 128, 160})
         assert(pool_bytes(nullptr, n * mib) == n * mib);

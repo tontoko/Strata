@@ -7,6 +7,34 @@
 
 namespace strata::glimmer::panels {
 
+// Independent generations for each producer/consumer fence. Publish only
+// after a successful record, so a failed attempt cannot advance the wait.
+template<class Guard, std::size_t Depth = 8>
+class EventRing {
+    static_assert(Depth > 0);
+    Guard events_[Depth];
+    std::size_t next_ = 0;
+    bool wrapped_ = false;
+public:
+    void create(int device, unsigned flags) {
+        reset();
+        for (auto& event : events_) event.create(device, flags);
+    }
+    void reset() {
+        for (auto& event : events_) event.reset();
+        next_ = 0;
+        wrapped_ = false;
+    }
+    template<class Record> void record(Record fn) {
+        fn(events_[next_].get(), wrapped_);
+        if (++next_ == Depth) {
+            next_ = 0;
+            wrapped_ = true;
+        }
+    }
+    auto get() const { return events_[next_ ? next_ - 1 : Depth - 1].get(); }
+};
+
 inline std::size_t pool_bytes(const char* env, std::size_t planned) {
     if (!env) return planned;
     const std::string_view value(env);
