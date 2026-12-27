@@ -131,8 +131,13 @@ inline int gguf_type_to_hy4_fmt(uint32_t gt) {
         case 12: return GCPU_Q4_K;    // Q4_K -> 12
         case 14: return GCPU_Q6_K;    // Q6_K -> 14
         case 16: return GCPU_IQ2_XXS; // IQ2_XXS -> 16
+        case 17: return GCPU_IQ2_XS;  // IQ2_XS -> 17
         case 18: return GCPU_IQ3_XXS; // IQ3_XXS -> 18
+        case 21: return GCPU_IQ3_S;   // IQ3_S -> 21
+        case 22: return GCPU_IQ2_S;   // IQ2_S -> 22
+        case 23: return GCPU_IQ4_XS;  // IQ4_XS -> 23
         case 30: return GCPU_BF16;    // BF16 -> 30
+        case 41: return GCPU_Q1_0;    // Q1_0 -> 41
         case 43: return 43;           // F8_E4M3 -> 43
         default: return -1;
     }
@@ -147,8 +152,13 @@ inline bool gguf_type_geom(uint32_t gt, uint64_t& blk_elems, uint64_t& blk_bytes
         case 12: blk_elems = 256; blk_bytes = 144; return true;  // Q4_K
         case 14: blk_elems = 256; blk_bytes = 210; return true;  // Q6_K
         case 16: blk_elems = 256; blk_bytes = 66;  return true;  // IQ2_XXS
+        case 17: blk_elems = 256; blk_bytes = 74;  return true;  // IQ2_XS
         case 18: blk_elems = 256; blk_bytes = 98;  return true;  // IQ3_XXS
+        case 21: blk_elems = 256; blk_bytes = 110; return true;  // IQ3_S
+        case 22: blk_elems = 256; blk_bytes = 82;  return true;  // IQ2_S
+        case 23: blk_elems = 256; blk_bytes = 136; return true;  // IQ4_XS
         case 30: blk_elems = 1;   blk_bytes = 2;   return true;  // BF16
+        case 41: blk_elems = 128; blk_bytes = 18;  return true;  // Q1_0
         case 43: blk_elems = 1;   blk_bytes = 1;   return true;  // F8_E4M3
         default: return false;
     }

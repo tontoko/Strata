@@ -20,16 +20,23 @@ enum GgufCpuFmt : int {
     GCPU_Q4_K    = 12,
     GCPU_Q6_K    = 14,
     GCPU_IQ2_XXS = 16,
+    GCPU_IQ2_XS  = 17,
     GCPU_IQ3_XXS = 18,
+    GCPU_IQ3_S   = 21,
+    GCPU_IQ2_S   = 22,
+    GCPU_IQ4_XS  = 23,
     GCPU_Q8_0    = 28,
     GCPU_BF16    = 30,
     GCPU_F16     = 31,
+    GCPU_Q1_0    = 41,
 };
 
 inline bool is_gguf_cpu_code(int code) {
     return code == GCPU_Q3_K || code == GCPU_Q4_K || code == GCPU_Q6_K ||
-           code == GCPU_IQ2_XXS || code == GCPU_IQ3_XXS ||
-           code == GCPU_Q8_0 || code == GCPU_BF16 || code == GCPU_F16;
+           code == GCPU_IQ2_XXS || code == GCPU_IQ2_XS || code == GCPU_IQ3_XXS ||
+           code == GCPU_IQ3_S || code == GCPU_IQ2_S || code == GCPU_IQ4_XS ||
+           code == GCPU_Q8_0 || code == GCPU_BF16 || code == GCPU_F16 ||
+           code == GCPU_Q1_0;
 }
 
 inline size_t gguf_cpu_row_bytes(int code, int K = 1536) {
@@ -38,10 +45,15 @@ inline size_t gguf_cpu_row_bytes(int code, int K = 1536) {
         case GCPU_Q4_K:    return (size_t)(K / 256) * 144u;
         case GCPU_Q6_K:    return (size_t)(K / 256) * 210u;
         case GCPU_IQ2_XXS: return (size_t)(K / 256) * 66u;
+        case GCPU_IQ2_XS:  return (size_t)(K / 256) * 74u;
         case GCPU_IQ3_XXS: return (size_t)(K / 256) * 98u;
+        case GCPU_IQ3_S:   return (size_t)(K / 256) * 110u;
+        case GCPU_IQ2_S:   return (size_t)(K / 256) * 82u;
+        case GCPU_IQ4_XS:  return (size_t)(K / 256) * 136u;
         case GCPU_Q8_0:    return (size_t)(K / 32)  * 34u;
         case GCPU_BF16:    return (size_t)K * 2u;
         case GCPU_F16:     return (size_t)K * 2u;
+        case GCPU_Q1_0:    return (size_t)(K / 128) * 18u;
         default:           return 0u;
     }
 }
@@ -382,6 +394,144 @@ inline float dot_iq3xxs_scalar(const uint8_t* row, const GgufActRow* x) {
     return acc;
 }
 
+inline float dot_iq2xs_scalar(const uint8_t* row, const GgufActRow* x) {
+    float acc = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 74;
+        const Q8KBlk& xb = x->blk[s];
+        const float d = fp16_to_f32(ld16(b)) * xb.d * 0.25f;
+        float sb_sum = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t sc_byte = b[66 + ib];
+            const float sc0 = 0.5f + (float)(sc_byte & 0xFu);
+            const float sc1 = 0.5f + (float)(sc_byte >> 4);
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q16 = ld16(b + 2 + (ib * 4 + l) * 2);
+                const uint64_t gval = gcpu_tab::iq2xs_grid[q16 & 511u];
+                const uint32_t sgn = ksigns_even8(q16 >> 9);
+                const int8_t* xp = xb.qs + ib * 32 + l * 8;
+                int32_t dot = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int mag = (int)((gval >> (8 * j)) & 0xFFu);
+                    dot += ((sgn >> j) & 1u) ? -mag * (int)xp[j] : mag * (int)xp[j];
+                }
+                sb_sum += ((l < 2) ? sc0 : sc1) * (float)dot;
+            }
+        }
+        acc += d * sb_sum;
+    }
+    return acc;
+}
+
+inline float dot_iq2s_scalar(const uint8_t* row, const GgufActRow* x) {
+    float acc = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 82;
+        const Q8KBlk& xb = x->blk[s];
+        const float d = fp16_to_f32(ld16(b)) * xb.d * 0.25f;
+        float sb_sum = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t qh_b = b[66 + ib];
+            const uint8_t sc_byte = b[74 + ib];
+            const float sc0 = 0.5f + (float)(sc_byte & 0xFu);
+            const float sc1 = 0.5f + (float)(sc_byte >> 4);
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = (uint32_t)b[2 + ib * 4 + l] | (((uint32_t)(qh_b >> (2 * l)) & 3u) << 8);
+                const uint64_t gval = gcpu_tab::iq2s_grid[idx];
+                const uint32_t sgn = b[34 + ib * 4 + l];
+                const int8_t* xp = xb.qs + ib * 32 + l * 8;
+                int32_t dot = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int mag = (int)((gval >> (8 * j)) & 0xFFu);
+                    dot += ((sgn >> j) & 1u) ? -mag * (int)xp[j] : mag * (int)xp[j];
+                }
+                sb_sum += ((l < 2) ? sc0 : sc1) * (float)dot;
+            }
+        }
+        acc += d * sb_sum;
+    }
+    return acc;
+}
+
+inline float dot_iq3s_scalar(const uint8_t* row, const GgufActRow* x) {
+    float acc = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 110;
+        const Q8KBlk& xb = x->blk[s];
+        const float d = fp16_to_f32(ld16(b)) * xb.d;
+        float sb_sum = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t qh_b = b[66 + ib];
+            const uint8_t sc_byte = b[106 + (ib >> 1)];
+            const int sc4 = (ib & 1) ? (sc_byte >> 4) : (sc_byte & 0xFu);
+            const float sc = (float)(1 + 2 * sc4);
+            int32_t dot = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx0 = (uint32_t)b[2 + ib * 8 + l * 2 + 0] | (((uint32_t)(qh_b >> (2 * l)) & 1u) << 8);
+                const uint32_t idx1 = (uint32_t)b[2 + ib * 8 + l * 2 + 1] | (((uint32_t)(qh_b >> (2 * l + 1)) & 1u) << 8);
+                const uint32_t g0 = gcpu_tab::iq3s_grid[idx0];
+                const uint32_t g1 = gcpu_tab::iq3s_grid[idx1];
+                const uint32_t sgn = b[74 + ib * 4 + l];
+                const int8_t* xp = xb.qs + ib * 32 + l * 8;
+                for (int j = 0; j < 4; ++j) {
+                    const int m0 = (int)((g0 >> (8 * j)) & 0xFFu);
+                    const int m1 = (int)((g1 >> (8 * j)) & 0xFFu);
+                    dot += ((sgn >> j) & 1u)       ? -m0 * (int)xp[j]     : m0 * (int)xp[j];
+                    dot += ((sgn >> (j + 4)) & 1u) ? -m1 * (int)xp[j + 4] : m1 * (int)xp[j + 4];
+                }
+            }
+            sb_sum += sc * (float)dot;
+        }
+        acc += d * sb_sum;
+    }
+    return acc;
+}
+
+inline float dot_iq4xs_scalar(const uint8_t* row, const GgufActRow* x) {
+    float acc = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        const uint8_t* b = row + (size_t)s * 136;
+        const Q8KBlk& xb = x->blk[s];
+        const float d = fp16_to_f32(ld16(b)) * xb.d;
+        const uint16_t sh = ld16(b + 2);
+        int32_t isum = 0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4);
+            const uint8_t* qs = b + 8 + ib * 16;
+            const int8_t* xp = xb.qs + ib * 32;
+            int32_t dot = 0;
+            for (int j = 0; j < 16; ++j) {
+                dot += (int)gcpu_tab::kvalues_iq4nl[qs[j] & 0xFu] * (int)xp[j];
+                dot += (int)gcpu_tab::kvalues_iq4nl[qs[j] >> 4]   * (int)xp[j + 16];
+            }
+            isum += (ls - 32) * dot;
+        }
+        acc += d * (float)isum;
+    }
+    return acc;
+}
+
+inline float dot_q10_scalar(const uint8_t* row, const GgufActRow* x) {
+    float acc = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        const Q8KBlk& xb = x->blk[s];
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* blk = row + (size_t)(s * 2 + h) * 18;
+            const float d = fp16_to_f32(ld16(blk)) * xb.d;
+            int32_t dot = 0;
+            for (int bi = 0; bi < 16; ++bi) {
+                const uint8_t bits = blk[2 + bi];
+                const int8_t* xp = xb.qs + h * 128 + bi * 8;
+                for (int j = 0; j < 8; ++j) {
+                    dot += ((bits >> j) & 1u) ? (int)xp[j] : -(int)xp[j];
+                }
+            }
+            acc += d * (float)dot;
+        }
+    }
+    return acc;
+}
+
 inline float dot_q80_scalar(const uint8_t* row, const GgufActRow* x) {
     float acc = 0.0f;
     for (int s = 0; s < 6; ++s) {
@@ -422,10 +572,15 @@ inline void rows_gemm_scalar(int code, const uint8_t* W, int nrows, const GgufAc
                 case GCPU_Q6_K:    v = dot_q6k_scalar(rp, X[i]); break;
                 case GCPU_Q3_K:    v = dot_q3k_scalar(rp, X[i]); break;
                 case GCPU_IQ2_XXS: v = dot_iq2xxs_scalar(rp, X[i]); break;
+                case GCPU_IQ2_XS:  v = dot_iq2xs_scalar(rp, X[i]); break;
                 case GCPU_IQ3_XXS: v = dot_iq3xxs_scalar(rp, X[i]); break;
+                case GCPU_IQ3_S:   v = dot_iq3s_scalar(rp, X[i]); break;
+                case GCPU_IQ2_S:   v = dot_iq2s_scalar(rp, X[i]); break;
+                case GCPU_IQ4_XS:  v = dot_iq4xs_scalar(rp, X[i]); break;
                 case GCPU_Q8_0:    v = dot_q80_scalar(rp, X[i]); break;
                 case GCPU_BF16:    v = dot_bf16_scalar(rp, X[i]); break;
                 case GCPU_F16:     v = dot_f16_scalar(rp, X[i]); break;
+                case GCPU_Q1_0:    v = dot_q10_scalar(rp, X[i]); break;
                 default: break;
             }
             out[(size_t)i * nrows + r] = v;
@@ -765,7 +920,7 @@ static inline void rows_gemm_avx2(int code, const uint8_t* W, int nrows, const G
         case GCPU_Q8_0:    rows_fmt_avx2<GCPU_Q8_0>(W, nrows, X, m, out, pf); break;
         case GCPU_BF16:    rows_fmt_avx2<GCPU_BF16>(W, nrows, X, m, out, pf); break;
         case GCPU_F16:     rows_fmt_avx2<GCPU_F16>(W, nrows, X, m, out, pf); break;
-        default: break;
+        default:           rows_gemm_scalar(code, W, nrows, X, m, out); break;
     }
 }
 

@@ -597,7 +597,7 @@ void rows_gemm_gguf(int code, const uint8_t* W, int nrows, const GgufActRow* con
         case GCPU_Q8_0:    rows_fmt_gguf_k512<GCPU_Q8_0>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_BF16:    rows_fmt_gguf_k512<GCPU_BF16>(W, nrows, X, m, out, pf_rows); break;
         case GCPU_F16:     rows_fmt_gguf_k512<GCPU_F16>(W, nrows, X, m, out, pf_rows); break;
-        default: break;
+        default:           gcpu::rows_gemm_scalar(code, W, nrows, X, m, out); break;
     }
 }
 
