@@ -559,6 +559,31 @@ void engram_aligned_free(void* p) {
 #endif
 }
 
+namespace {
+struct EngramScratch {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    ~EngramScratch() {
+        if (ptr) engram_aligned_free(ptr);
+    }
+    uint8_t* acquire(size_t bytes) {
+        if (bytes == 0) bytes = ENGRAM_PAGE;
+        if (bytes <= cap) return ptr;
+        const size_t ncap = std::max(bytes, cap + (cap >> 1));
+        uint8_t* np = (uint8_t*)engram_aligned_alloc(ncap);
+        if (!np) return nullptr;
+        if (ptr) engram_aligned_free(ptr);
+        ptr = np;
+        cap = ncap;
+        return ptr;
+    }
+};
+static uint8_t* engram_scratch_buf(int slot, size_t bytes) {
+    thread_local EngramScratch pool[2];
+    return pool[slot & 1].acquire(bytes);
+}
+}  // namespace
+
 // ---------------------------------------------------------------- PageFile
 #if defined(_WIN32)
 static std::wstring widen(const std::string& s) {
@@ -1005,7 +1030,7 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
 
         // Sort misses by p0 so we can stream in batches when P > B without holding huge RAM
         if (P <= B) {
-            uint8_t* buf = (uint8_t*)engram_aligned_alloc(P * ENGRAM_PAGE);
+            uint8_t* buf = engram_scratch_buf(0, P * ENGRAM_PAGE);
             if (!buf) { err = "fetch_raw(gguf): out of memory for page buffer"; return false; }
             std::string ioerr;
             auto t0 = Clock::now();
@@ -1013,7 +1038,7 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
             st_io_ns_ += ns_since(t0);
             st_pages_ += P;
             st_bytes_ += P * ENGRAM_PAGE;
-            if (!ok) { engram_aligned_free(buf); err = "fetch_raw(gguf): " + ioerr; return false; }
+            if (!ok) { err = "fetch_raw(gguf): " + ioerr; return false; }
             for (const auto& m : misses) {
                 uint8_t* dst = out + m.out_idx * rb;
                 const uint8_t* pg0 = buf + pmap[m.p0] * ENGRAM_PAGE;
@@ -1027,11 +1052,10 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 }
                 if (lru_cap_ && lru_find(m.row_id) < 0) lru_insert(m.row_id, dst);
             }
-            engram_aligned_free(buf);
         } else {
             // Large prefill batch (> 32 MiB unique pages): sort misses by p0 and read page windows of <= B pages
             std::sort(misses.begin(), misses.end(), [](const GgufEngMiss& a, const GgufEngMiss& b) { return a.p0 < b.p0; });
-            uint8_t* buf = (uint8_t*)engram_aligned_alloc(B * ENGRAM_PAGE);
+            uint8_t* buf = engram_scratch_buf(0, B * ENGRAM_PAGE);
             if (!buf) { err = "fetch_raw(gguf): out of memory for page buffer"; return false; }
             size_t mi = 0;
             while (mi < misses.size()) {
@@ -1055,7 +1079,7 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 st_io_ns_ += ns_since(t0);
                 st_pages_ += bp.size();
                 st_bytes_ += bp.size() * ENGRAM_PAGE;
-                if (!ok) { engram_aligned_free(buf); err = "fetch_raw(gguf): " + ioerr; return false; }
+                if (!ok) { err = "fetch_raw(gguf): " + ioerr; return false; }
                 std::unordered_map<uint64_t, size_t> bpm;
                 bpm.reserve(bp.size() * 2);
                 for (size_t i = 0; i < bp.size(); ++i) bpm.emplace(bp[i], i);
@@ -1075,7 +1099,6 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
                 }
                 mi = mj;
             }
-            engram_aligned_free(buf);
         }
         st_fetch_ns_ += ns_since(t_start);
         return true;
@@ -1145,8 +1168,8 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     const size_t B = 8192;  // pages per batch = 32 MiB
     const uint64_t base_page = sec4_off_ / ENGRAM_PAGE;
     const size_t BA = std::min(P, B);  // small fetches (decode: ~64 pages) must not allocate two 32 MiB buffers
-    uint8_t* buf[2] = {(uint8_t*)engram_aligned_alloc(BA * ENGRAM_PAGE), (uint8_t*)engram_aligned_alloc(BA * ENGRAM_PAGE)};
-    if (!buf[0] || !buf[1]) { engram_aligned_free(buf[0]); engram_aligned_free(buf[1]); err = "fetch_raw: out of memory for page buffers"; return false; }
+    uint8_t* buf[2] = {engram_scratch_buf(0, BA * ENGRAM_PAGE), engram_scratch_buf(1, BA * ENGRAM_PAGE)};
+    if (!buf[0] || !buf[1]) { err = "fetch_raw: out of memory for page buffers"; return false; }
     bool ok = true;
     std::string ioerr;
     auto read_batch = [&](size_t pb, size_t pe, uint8_t* dst) -> bool {
@@ -1186,8 +1209,6 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
         }
         if (fut.valid()) ok = fut.get();
     }
-    engram_aligned_free(buf[0]);
-    engram_aligned_free(buf[1]);
     st_fetch_ns_ += ns_since(t_start);
     if (!ok) { err = "fetch_raw: " + ioerr; return false; }
     return true;
