@@ -402,6 +402,11 @@ struct DeviceWorkspace {
     uint8_t* tile_deq_buf = nullptr;
     size_t tile_deq_pool_bytes = 2ull * kTileDeqPanelBytes;
     size_t tile_deq_panel_bytes = kTileDeqPanelBytes;
+    cudaStream_t deq_stream = nullptr;
+    CudaEventGuard deq_done[2];
+    CudaEventGuard gemm_done[2];
+    bool tile_panel_armed[2] = {false, false};
+    bool tile_overlap_events_ready = false;
     uint32_t* d_amax_u32 = nullptr;
     float* d_act_scale = nullptr;
     int32_t* d_tok_ids = nullptr; // [max(kMaxChunk, 64)] token IDs for zero-copy GPU embedding gather
@@ -516,12 +521,19 @@ struct DeviceWorkspace {
     ~DeviceWorkspace() { free_all(); }
 
     void free_all() {
-        const bool any_gpu = (stream || copy_out_stream || copy_in_stream ||
+        const bool any_gpu = (stream || deq_stream || copy_out_stream || copy_in_stream ||
                               ev_emb_h2d || ev_tok_h2d || !ptrs_.empty() || !vmm_k.empty() || !vmm_v.empty());
         if (any_gpu) cudaSetDevice(dev);
 
         ev_emb_h2d.reset();
         ev_tok_h2d.reset();
+        deq_done[0].reset();
+        deq_done[1].reset();
+        gemm_done[0].reset();
+        gemm_done[1].reset();
+        tile_panel_armed[0] = false;
+        tile_panel_armed[1] = false;
+        tile_overlap_events_ready = false;
         ev_x_ready.reset();
         ev_d2h_done.reset();
         ev_h2d_done.reset();
@@ -541,6 +553,7 @@ struct DeviceWorkspace {
         ptrs_.clear();
         if (copy_out_stream) { cudaStreamDestroy(copy_out_stream); copy_out_stream = nullptr; }
         if (copy_in_stream) { cudaStreamDestroy(copy_in_stream); copy_in_stream = nullptr; }
+        if (deq_stream) { cudaStreamDestroy(deq_stream); deq_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         alloc_bytes = 0;
     }
@@ -2588,6 +2601,19 @@ struct GlimmerEngine::Impl {
             size_t reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
                 : std::max<size_t>(768ull << 20, total_b / 16u);
+#ifndef _WIN32
+            if (!ws[d].is_uma) {
+                if (const char* env_res = std::getenv("GLIMMER_IQ_REPACK_RESERVE_MIB")) {
+                    const long long mib = std::atoll(env_res);
+                    if (mib > 0) {
+                        const size_t min_res = 768ull << 20;
+                        const size_t max_res = total_b / 2u;
+                        const size_t req_res = static_cast<size_t>(mib) << 20;
+                        reserve = std::min(std::max(req_res, min_res), std::max(min_res, max_res));
+                    }
+                }
+            }
+#endif
 #ifdef _WIN32
             if (!ws[d].is_uma) {
                 // Keep generous dedicated WDDM headroom (especially under paged batching) so IQ repack never spills.
@@ -2943,6 +2969,59 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));
             }
             const float alpha = nvfp4_s;
+            const int num_tiles = (N + max_tile_rows - 1) / max_tile_rows;
+            static const int env_deq_overlap = []() {
+                const char* s = std::getenv("GLIMMER_DEQ_OVERLAP");
+                if (!s || !s[0]) return -1;
+                return (std::atoi(s) != 0) ? 1 : 0;
+            }();
+            const bool want_overlap = (env_deq_overlap == 1) || (env_deq_overlap == -1 && !w.is_uma);
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(w.stream, &cap_st) == cudaSuccess &&
+                                    cap_st != cudaStreamCaptureStatusNone);
+            const bool use_overlap = want_overlap && !capturing && num_tiles > 1;
+            if (use_overlap) {
+                if (!w.tile_overlap_events_ready) {
+                    GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.deq_stream, cudaStreamNonBlocking));
+                    w.deq_done[0].create(w.dev, cudaEventDisableTiming);
+                    w.deq_done[1].create(w.dev, cudaEventDisableTiming);
+                    w.gemm_done[0].create(w.dev, cudaEventDisableTiming);
+                    w.gemm_done[1].create(w.dev, cudaEventDisableTiming);
+                    w.tile_overlap_events_ready = true;
+                }
+                auto enqueue_deq = [&](int ti) {
+                    const int slot = ti & 1;
+                    const int r0 = ti * max_tile_rows;
+                    const int tn = std::min(max_tile_rows, N - r0);
+                    auto* panel = reinterpret_cast<__nv_bfloat16*>(
+                        w.tile_deq_buf + static_cast<size_t>(slot) * w.tile_deq_panel_bytes);
+                    if (w.tile_panel_armed[slot]) {
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.deq_stream, w.gemm_done[slot].get(), 0));
+                    }
+                    if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, r0, tn, K, w.deq_stream)) {
+                        throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(w.deq_done[slot].get(), w.deq_stream));
+                };
+                enqueue_deq(0);
+                for (int ti = 0; ti < num_tiles; ++ti) {
+                    const int slot = ti & 1;
+                    const int row0 = ti * max_tile_rows;
+                    const int tile_n = std::min(max_tile_rows, N - row0);
+                    auto* panel = reinterpret_cast<__nv_bfloat16*>(
+                        w.tile_deq_buf + static_cast<size_t>(slot) * w.tile_deq_panel_bytes);
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.deq_done[slot].get(), 0));
+                    if (ti + 1 < num_tiles) {
+                        enqueue_deq(ti + 1);
+                    }
+                    if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
+                        throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(w.gemm_done[slot].get(), w.stream));
+                    w.tile_panel_armed[slot] = true;
+                }
+                return;
+            }
             for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
@@ -2952,6 +3031,14 @@ struct GlimmerEngine::Impl {
                 }
                 if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
+                }
+            }
+            if (w.tile_overlap_events_ready) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.gemm_done[0].get(), w.stream));
+                w.tile_panel_armed[0] = true;
+                if (num_tiles > 1) {
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(w.gemm_done[1].get(), w.stream));
+                    w.tile_panel_armed[1] = true;
                 }
             }
             return;
