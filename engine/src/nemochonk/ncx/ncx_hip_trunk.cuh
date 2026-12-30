@@ -16,20 +16,21 @@ template <int KT, int RW, bool X16, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
                                                   int fwht, float clamp_scale, OutT* __restrict__ y) {
     constexpr int K = KT, NC = K / 512, NCH = K / 128;
+    constexpr int NC_PRE = (RW * NC > 32) ? (NC / 2) : NC;
     __shared__ __align__(16) int8_t xh[K];
     __shared__ __align__(16) int8_t xl[X16 ? K : 16];
     __shared__ float xsc[NCH];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 8 + warp) * RW;
-    uint4 qq[RW][NC];
-    float e[RW][NC];
+    uint4 qq[RW][NC_PRE];
+    float e[RW][NC_PRE];
     #pragma unroll
     for (int r = 0; r < RW; ++r) {
         const int row = min(row0 + r, N - 1);
         const int8_t* qr = q + (size_t)row * K;
         const float* sr = sc + (size_t)row * (K >> 6);
         #pragma unroll
-        for (int c = 0; c < NC; ++c) {
+        for (int c = 0; c < NC_PRE; ++c) {
             const int base = c * 512 + lane * 16;
             qq[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
             e[r][c] = sr[base >> 6];
@@ -56,7 +57,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
     #pragma unroll
     for (int r = 0; r < RW; ++r) acc[r] = 0.f;
     #pragma unroll
-    for (int c = 0; c < NC; ++c) {
+    for (int c = 0; c < NC_PRE; ++c) {
         const int base = c * 512 + lane * 16;
         const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
         uint4 l4 = make_uint4(0, 0, 0, 0);
@@ -76,6 +77,35 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
                 acc[r] = fmaf(e[r][c] * s, (float)(sh * 256 + sl), acc[r]);
             } else {
                 acc[r] = fmaf(e[r][c] * s, (float)sh, acc[r]);
+            }
+        }
+    }
+    if constexpr (NC_PRE < NC) {
+        #pragma unroll 1
+        for (int c = NC_PRE; c < NC; ++c) {
+            const int base = c * 512 + lane * 16;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
+            uint4 l4 = make_uint4(0, 0, 0, 0);
+            if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
+            const float s = xsc[base >> 7];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const int row = min(row0 + r, N - 1);
+                const uint4 qv = ncx_ldcs_u4(reinterpret_cast<const uint4*>(q + (size_t)row * K + base));
+                const float ev = sc[(size_t)row * (K >> 6) + (base >> 6)];
+                int sh = __dp4a((int)qv.x, (int)h4.x, 0);
+                sh = __dp4a((int)qv.y, (int)h4.y, sh);
+                sh = __dp4a((int)qv.z, (int)h4.z, sh);
+                sh = __dp4a((int)qv.w, (int)h4.w, sh);
+                if constexpr (X16) {
+                    int sl = __dp4a((int)qv.x, (int)l4.x, 0);
+                    sl = __dp4a((int)qv.y, (int)l4.y, sl);
+                    sl = __dp4a((int)qv.z, (int)l4.z, sl);
+                    sl = __dp4a((int)qv.w, (int)l4.w, sl);
+                    acc[r] = fmaf(ev * s, (float)(sh * 256 + sl), acc[r]);
+                } else {
+                    acc[r] = fmaf(ev * s, (float)sh, acc[r]);
+                }
             }
         }
     }
