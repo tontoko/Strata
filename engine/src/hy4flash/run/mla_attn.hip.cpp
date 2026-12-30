@@ -857,7 +857,11 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
             }
         } else {
             const _Float16* krow = rows + (size_t)slot * MLA_ROW;
+#if HY4_GFX12
 #pragma unroll 12
+#else
+#pragma unroll 4
+#endif
             for (int kk = 0; kk < MLA_ROW / 16; ++kk) {
                 hv_t af = ld_hv(&sQ[l16 * QP + kk * 16], hi);
                 hv_t bf = ld_hv(krow + kk * 16, hi);
@@ -2110,6 +2114,7 @@ __global__ void __launch_bounds__(256) k_prep_q_dec(const uint8_t* __restrict__ 
     for (int m = 0; m < MT; ++m)
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[m][k] = 0.f;
+#pragma unroll 1
     for (int ii = 0; ii < 24; ++ii) {
         const int i = wave * 24 + ii;
         const uint8_t* blk = kvb + ((size_t)h * 448 + i) * (2 * SB) + s * SB;

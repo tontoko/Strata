@@ -171,12 +171,36 @@ template <int MTE>
 __device__ __forceinline__ void gu_dec_rows(const ExpertDev& ed, const uint8_t* body, int r, const uint4* xs, int lane, int n, int base, __half* h2) {
     const int rb = code_row_bytes(ed.gu_code, MOE_D);
     const uint8_t* gu = body + 3072;
+    const float sq = __half2float(((const __half*)body)[r]);
+    if constexpr (MTE == 16) {
+        // Split 16 tokens into two 8-token passes to avoid 300+ VGPR spills on gfx1151 (weights stay L1/L2-hot, bit-identical).
+        for (int mb = 0; mb < 16; mb += 8) {
+            if (mb >= n) break;
+            const int lim = (n - mb < 8) ? (n - mb) : 8;
+            float ag[8], au[8];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) { ag[m] = 0.f; au[m] = 0.f; }
+            row_dot_sw<8>(ed.gu_code, gu + (size_t)r * rb, xs + mb * 192, lane, ag);
+            row_dot_sw<8>(ed.gu_code, gu + (size_t)(MOE_D + r) * rb, xs + mb * 192, lane, au);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                float g = ag[m], u = au[m];
+#pragma unroll
+                for (int o = 16; o >= 1; o >>= 1) { g += __shfl_xor(g, o); u += __shfl_xor(u, o); }
+                if (lane == 0 && m < lim) {
+                    const float sg = g / (1.0f + expf(-g));
+                    const float hh = fminf(sg, 10.0f) * fminf(fmaxf(u, -10.0f), 10.0f);
+                    h2[(size_t)(base + mb + m) * MOE_D + r] = __float2half(hh / sq);
+                }
+            }
+        }
+        return;
+    }
     float ag[MTE], au[MTE];
 #pragma unroll
     for (int m = 0; m < MTE; ++m) { ag[m] = 0.f; au[m] = 0.f; }
     row_dot_sw<MTE>(ed.gu_code, gu + (size_t)r * rb, xs, lane, ag);
     row_dot_sw<MTE>(ed.gu_code, gu + (size_t)(MOE_D + r) * rb, xs, lane, au);
-    const float sq = __half2float(((const __half*)body)[r]);
 #pragma unroll
     for (int m = 0; m < MTE; ++m) {
         float g = ag[m], u = au[m];
@@ -194,6 +218,30 @@ template <int MTE>
 __device__ __forceinline__ void dn_dec_rows(const ExpertDev& ed, const uint8_t* dn, int r0, const uint4* xs, int lane, int n, int base, const int* pairs,
                                             const float* topk_w, float* y) {
     const int rb = code_row_bytes(ed.dn_code, MOE_D);
+    if constexpr (MTE == 16) {
+        for (int rr = 0; rr < 2; ++rr) {
+            const int r = r0 + rr;
+            for (int mb = 0; mb < 16; mb += 8) {
+                if (mb >= n) break;
+                const int lim = (n - mb < 8) ? (n - mb) : 8;
+                float a[8];
+#pragma unroll
+                for (int m = 0; m < 8; ++m) a[m] = 0.f;
+                row_dot_sw<8>(ed.dn_code, dn + (size_t)r * rb, xs + mb * 192, lane, a);
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    float v = a[m];
+#pragma unroll
+                    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor(v, o);
+                    if (lane == 0 && m < lim) {
+                        const int pid = pairs[base + mb + m];
+                        y[(size_t)pid * MOE_D + r] = v * topk_w[pid];
+                    }
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
         const int r = r0 + rr;
